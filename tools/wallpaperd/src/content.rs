@@ -313,7 +313,9 @@ impl Content {
                 renderer, clock, ..
             } => {
                 clock.synchronize(timeline);
-                renderer.synchronize_media(timeline)
+                renderer.synchronize_media(timeline)?;
+                self.dirty |= !self.paused;
+                Ok(())
             }
             Engine::Shader { clock, .. } => {
                 clock.synchronize(timeline);
@@ -443,6 +445,7 @@ impl Content {
     pub fn ready(&self) -> bool {
         self.ready
             && match &self.engine {
+                Engine::RustScene { .. } => !self.dirty,
                 Engine::Video(video) => video.ready(),
                 Engine::Web(web) => web.ready(),
                 Engine::Application(app) => app.ready(),

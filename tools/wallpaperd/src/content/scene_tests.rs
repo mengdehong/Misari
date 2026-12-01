@@ -5,6 +5,64 @@ mod scene_tests {
         use super::*;
 
         #[test]
+        #[ignore = "requires EGL/GLES 3"]
+        fn scene_clock_change_invalidates_prepared_frame() {
+            let root = fixture(json!({
+                "project.json":{"type":"scene","file":"scene.pkg"},
+                "scene.json":{"general":{"orthogonalprojection":{"width":4,"height":4}},"objects":[
+                    {"id":1,"image":"image.json","origin":"2 2 0","size":"4 4"}
+                ]},
+                "image.json":{"material":"material.json"},
+                "material.json":{"passes":[{"shader":"clock"}]},
+            }));
+            std::fs::create_dir_all(root.path().join("shaders")).unwrap();
+            std::fs::write(
+                root.path().join("shaders/clock.vert"),
+                "attribute vec3 a_Position;uniform mat4 g_ModelViewProjectionMatrix;void main(){gl_Position=mul(vec4(a_Position,1),g_ModelViewProjectionMatrix);}",
+            )
+            .unwrap();
+            std::fs::write(
+                root.path().join("shaders/clock.frag"),
+                "uniform float g_Time;void main(){gl_FragColor=vec4(g_Time,0,0,1);}",
+            )
+            .unwrap();
+            let (gpu, _) = canvas(4, 4);
+            let (wake, _reader) = UnixStream::pair().unwrap();
+            let selection = Selection {
+                asset_id: format!("we:{}", root.path().display()),
+                fit: crate::domain::Fit::Stretch,
+            };
+            let clock = wallpaper_media::clock::Timeline {
+                position_ns: 250_000_000,
+                sampled_ns: wallpaper_media::clock::now(),
+                running: false,
+            };
+            let mut candidate = Content::load_synchronized(
+                &gpu,
+                &selection,
+                Playback::default(),
+                &wake,
+                &Default::default(),
+                Some(clock),
+            )
+            .unwrap();
+            assert!(candidate.render(&gpu).unwrap());
+            assert!(candidate.ready());
+            assert_eq!(gpu.read_image(candidate.target()).unwrap().get_pixel(2, 2)[0], 64);
+
+            candidate
+                .synchronize(wallpaper_media::clock::Timeline {
+                    position_ns: 750_000_000,
+                    ..clock
+                })
+                .unwrap();
+            assert!(!candidate.ready());
+            assert!(candidate.render(&gpu).unwrap());
+            assert!(candidate.ready());
+            assert_eq!(gpu.read_image(candidate.target()).unwrap().get_pixel(2, 2)[0], 191);
+        }
+
+        #[test]
         #[ignore = "requires EGL/GLES and a real WE scene"]
         fn real_scene_pixels_pause_and_resume() {
             let root = std::path::PathBuf::from(
