@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
+    time::{Duration, Instant},
 };
 
 mod shaderc;
@@ -366,8 +367,10 @@ fn expand(
     Ok(expanded)
 }
 
+const COMPILER_IDLE: Duration = Duration::from_secs(5);
+
 thread_local! {
-    static SHADER_COMPILER: RefCell<Option<shaderc::Compiler>> = const { RefCell::new(None) };
+    static SHADER_COMPILER: RefCell<Option<(shaderc::Compiler, Instant)>> = const { RefCell::new(None) };
 }
 
 /// Releases the lazy compiler when a scene build finishes or fails.
@@ -380,12 +383,27 @@ impl Drop for CompilerScope {
     }
 }
 
-fn lower(source: &str, stage: shaderc::ShaderKind) -> Result<String> {
-    SHADER_COMPILER.with_borrow_mut(|compiler| {
-        if compiler.is_none() {
-            *compiler = Some(shaderc::Compiler::new()?);
+/// Releases the current thread's idle shader compiler or returns its release deadline.
+pub fn maintain_shader_compiler(now: Instant) -> Option<Instant> {
+    SHADER_COMPILER.with_borrow_mut(|cached| {
+        let (_, deadline) = cached.as_ref()?;
+        if *deadline > now {
+            return Some(*deadline);
         }
-        lower_with_compiler(compiler.as_ref().unwrap(), source, stage)
+        *cached = None;
+        None
+    })
+}
+
+fn lower(source: &str, stage: shaderc::ShaderKind) -> Result<String> {
+    SHADER_COMPILER.with_borrow_mut(|cached| {
+        let compiler = match cached.take() {
+            Some((compiler, _)) => compiler,
+            None => shaderc::Compiler::new()?,
+        };
+        let result = lower_with_compiler(&compiler, source, stage);
+        *cached = Some((compiler, Instant::now() + COMPILER_IDLE));
+        result
     })
 }
 

@@ -23,3 +23,4 @@ pub use camera::Fit;
 pub use render::Renderer;
 pub use scene::bindings::Properties;
 pub use script::ScriptStorage;
+pub use shader::maintain_shader_compiler;

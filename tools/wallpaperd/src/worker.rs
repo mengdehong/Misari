@@ -1553,6 +1553,7 @@ impl Presenter {
             .chain(throttle)
             .chain(candidate)
             .chain(self.switch.pending().map(|p| p.deadline))
+            .chain(we_scene::maintain_shader_compiler(Instant::now()))
             .min()
             .map_or(-1, |deadline| {
                 deadline
