@@ -19,9 +19,6 @@ mod thumbnails;
 mod web;
 mod worker;
 
-#[cfg(test)]
-mod benchmark;
-
 use std::{
     io::{BufRead, BufReader, IsTerminal, Write},
     os::unix::net::UnixStream,
@@ -47,7 +44,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    Serve,
+    Serve {
+        /// Exit successfully when a daemon already owns the session socket.
+        #[arg(long)]
+        if_needed: bool,
+    },
+    #[command(hide = true)]
+    Autostart,
     /// Open the wallpaper manager.
     #[cfg(feature = "ui")]
     Ui {
@@ -141,6 +144,11 @@ enum Command {
         #[arg(long)]
         output: Option<String>,
     },
+    /// Restart the renderer and restore the current wallpaper on one or all outputs.
+    RestartEngine {
+        #[arg(long)]
+        output: Option<String>,
+    },
     Status,
     /// Export the current wallpaper alone as a fitted PNG, without desktop windows.
     Snapshot {
@@ -189,7 +197,16 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve => session::serve(),
+        Command::Serve { if_needed } => session::serve(if_needed),
+        Command::Autostart => {
+            if std::env::var("XDG_CURRENT_DESKTOP")
+                .is_ok_and(|desktops| desktops.split(':').any(|name| name == "niri"))
+            {
+                session::serve(true)
+            } else {
+                Ok(())
+            }
+        }
         #[cfg(feature = "ui")]
         Command::Ui { page, diagnose } => Ok(wallpaper_ui::run(page, diagnose)?),
         Command::RenderWorker { output } => {
@@ -308,6 +325,9 @@ fn main() -> Result<()> {
             json!({"output":output,"fps":fps,"mute":mute,"volume":volume}),
         )?),
         Command::Release { output } => print_reply(request("release", json!({"output":output}))?),
+        Command::RestartEngine { output } => {
+            print_reply(request("restart_renderer", json!({"output":output}))?)
+        }
         Command::Subscribe => subscribe(),
     }
 }

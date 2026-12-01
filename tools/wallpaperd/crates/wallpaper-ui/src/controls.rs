@@ -484,7 +484,7 @@ impl<'a, Message: Clone + 'a> From<Checkbox<'a, Message>> for Element<'a, Messag
 pub fn switch_row<'a, Message: Clone + 'a>(
     label: &'a str,
     value: bool,
-    message: Message,
+    message: Option<Message>,
 ) -> Element<'a, Message> {
     use iced::widget::{self, toggler};
 
@@ -505,7 +505,7 @@ pub fn switch_row<'a, Message: Clone + 'a>(
     )
     .padding([10, 16])
     .width(Length::Fill)
-    .on_press(message.clone())
+    .on_press_maybe(message.clone())
     .style(|_, status| button::Style {
         background: match status {
             button::Status::Hovered => Some(palette::WASH.scale_alpha(0.12).into()),
@@ -520,8 +520,8 @@ pub fn switch_row<'a, Message: Clone + 'a>(
         ..Default::default()
     });
 
-    Control::new(row.into(), true, move |key| {
-        activate_key(key).then(|| message.clone())
+    Control::new(row.into(), message.is_some(), move |key| {
+        activate_key(key).then(|| message.clone()).flatten()
     })
     .into()
 }

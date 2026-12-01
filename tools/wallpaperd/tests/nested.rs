@@ -106,9 +106,11 @@ impl Rig {
                 .flatten()
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
                 .collect();
-            let display = sockets
-                .iter()
-                .find(|e| e.file_name().to_string_lossy().starts_with("wayland-"));
+            let display = sockets.iter().find(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("wayland-") && !name.ends_with("-agent")
+            });
             let socket = sockets
                 .iter()
                 .find(|e| e.file_name().to_string_lossy().starts_with("niri."));

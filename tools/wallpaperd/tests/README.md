@@ -6,6 +6,7 @@
 | --- | --- |
 | `quick` | 格式化、Clippy、Rust 单元测试 |
 | `nested` | 非 Web 的完整嵌套集成套件 |
+| `video` | 视频像素和时序 |
 | `properties`、`mouse`、`library`、`audio` | 属性事务、鼠标遮挡、素材库轮播、自动静音 |
 | `pixels`、`transitions`、`sync` | 场景像素、几何转场、跨屏时间轴 |
 | `spectrum`、`sounds`、`multioutput` | 频谱、场景音效、双输出隔离 |
@@ -17,5 +18,3 @@
 Web 默认使用 headless mmap；`WALLPAPERD_WEB_GPU=1` 使用硬件 EGL，`WALLPAPERD_WEB_DIRECT=1` 启用实验直接提交。GPU 检查需要嵌套 niri 或真实桌面，不能使用无 seat 的 headless Weston。
 
 `nested.rs` 管理共享运行环境，`nested/` 按 compositor、state、playback、web 组织用例；`support/` 提供音频服务器、场景与 Weston 夹具，`fixtures/` 存放属性定义。
-
-本轮删除独立 MPRIS 播放器模拟、重复的视频时序/切换和 Rust 鼠标 fit/parallax 组合，以及对应夹具、旧 X11 分支和兼容分组。缩略图保留视频与着色器两个代表路径，不再重复 GIF/作者预览/WE 视频组合。视频时序和渲染算法仍由 `src/content` 与 `we-scene` 检查；MPRIS 的 D-Bus 端到端覆盖已移除。

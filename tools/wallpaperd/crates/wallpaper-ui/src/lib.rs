@@ -96,6 +96,8 @@ enum Message {
     Picked(Result<Option<String>, String>),
     Command(&'static str, Value),
     CommandDone(Result<Value, String>),
+    Autostart(bool),
+    AutostartDone(Result<bool, String>),
     Opened(Result<Value, String>),
     Property(String, Value),
     EditColor(String),
@@ -217,6 +219,10 @@ struct App {
     fit: String,
     loading: bool,
     polling: bool,
+    engine_connected: bool,
+    engine_start_failed: bool,
+    autostart: Option<bool>,
+    autostart_saving: bool,
     busy: bool,
     notice: Option<Notice>,
     service: Value,
@@ -261,6 +267,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 fn load_task() -> Task<Message> {
     Task::perform(blocking(engine::load), Message::Loaded)
+}
+
+fn autostart_task() -> Task<Message> {
+    Task::perform(
+        blocking(|| Ok(engine::autostart_enabled())),
+        Message::AutostartDone,
+    )
 }
 
 fn zoom_shortcut(event: &keyboard::Event) -> Option<Zoom> {
@@ -345,6 +358,10 @@ impl App {
             fit: "填充".into(),
             loading: true,
             polling: false,
+            engine_connected: false,
+            engine_start_failed: false,
+            autostart: None,
+            autostart_saving: page == Page::Settings,
             busy: false,
             notice: None,
             service: json!({}),
@@ -380,6 +397,11 @@ impl App {
             app,
             Task::batch([
                 load_task(),
+                if page == Page::Settings {
+                    autostart_task()
+                } else {
+                    Task::none()
+                },
                 Task::perform(
                     blocking(|| services::execute(json!({"action":"status"}))),
                     Message::ServicePoll,
@@ -1016,6 +1038,10 @@ impl App {
                     return search;
                 }
                 self.sort = "名称 A–Z".into();
+                if page == Page::Settings && self.autostart.is_none() && !self.autostart_saving {
+                    self.autostart_saving = true;
+                    return autostart_task();
+                }
             }
 
             Message::Search(s) => {
@@ -1135,6 +1161,8 @@ impl App {
                 self.loading = false;
                 match result {
                     Ok(v) => {
+                        self.engine_connected = true;
+                        self.engine_start_failed = false;
                         self.previews.clear();
                         self.state = v["state"].clone();
                         self.catalog = array(&v["catalog"]).to_vec();
@@ -1170,7 +1198,10 @@ impl App {
                             return search;
                         }
                     }
-                    Err(e) => self.notice = Some(Notice::new(true, e)),
+                    Err(e) => {
+                        self.engine_start_failed = !self.engine_connected;
+                        self.notice = Some(Notice::new(true, e));
+                    }
                 }
             }
 
@@ -1199,10 +1230,7 @@ impl App {
 
                 if !self.polling && !self.loading {
                     self.polling = true;
-                    tasks.push(Task::perform(
-                        blocking(|| engine::request("get", json!({}))),
-                        Message::Polled,
-                    ));
+                    tasks.push(Task::perform(blocking(engine::status), Message::Polled));
                 }
 
                 if !self.service_polling && !self.service_busy {
@@ -1225,6 +1253,8 @@ impl App {
                 self.polling = false;
                 match result {
                     Ok(v) => {
+                        self.engine_connected = true;
+                        self.engine_start_failed = false;
                         self.state = v["state"].clone();
                         if !self.busy && self.library != self.state["library"] {
                             self.filtered_catalog.take();
@@ -1240,7 +1270,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        if self.notice.is_none() {
+                        if std::mem::take(&mut self.engine_connected) && self.notice.is_none() {
                             self.notice = Some(Notice::new(true, e));
                         }
                     }
@@ -1381,15 +1411,35 @@ impl App {
                 Err(e) => self.notice = Some(Notice::new(true, e)),
             },
             Message::Command(method, params) => return self.command(method, params),
+            Message::Autostart(enabled) if !self.autostart_saving => {
+                self.autostart_saving = true;
+                return Task::perform(
+                    blocking(move || engine::set_autostart(enabled)),
+                    Message::AutostartDone,
+                );
+            }
+            Message::Autostart(_) => {}
+            Message::AutostartDone(result) => {
+                self.autostart_saving = false;
+                match result {
+                    Ok(enabled) => self.autostart = Some(enabled),
+                    Err(error) => self.notice = Some(Notice::new(true, error)),
+                }
+            }
             Message::Opened(result) => {
                 if let Err(error) = result {
                     self.notice = Some(Notice::new(true, error));
                 }
             }
 
-            Message::CommandDone(result) => {
+            Message::CommandDone(mut result) => {
                 self.busy = false;
                 let active = self.active_command.take();
+                if let Some(("restart_renderer", _)) = active.as_ref()
+                    && let Ok(reply) = &mut result
+                {
+                    reply["message"] = json!("壁纸引擎已重启");
+                }
                 let deleting = active.as_ref().filter(|(m, _)| *m == "trash_wallpaper");
                 if let Ok(reply) = &result {
                     if let Some((_, params)) = deleting {
@@ -1462,10 +1512,7 @@ impl App {
                     }) {
                         load_task()
                     } else {
-                        Task::perform(
-                            blocking(|| engine::request("get", json!({}))),
-                            Message::Polled,
-                        )
+                        Task::perform(blocking(engine::status), Message::Polled)
                     };
                     return Task::batch([refresh, self.properties_task()]);
                 } else {

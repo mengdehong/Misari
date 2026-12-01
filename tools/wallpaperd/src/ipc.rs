@@ -160,7 +160,7 @@ pub mod server {
         collections::BTreeMap,
         fs, io,
         os::unix::{
-            fs::PermissionsExt,
+            fs::{OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
         path::PathBuf,
@@ -187,6 +187,7 @@ pub mod server {
 
     pub struct Server {
         pub listener: UnixListener,
+        _lock: fs::File,
         path: PathBuf,
         clients: BTreeMap<u64, Client>,
         next_id: u64,
@@ -195,9 +196,21 @@ pub mod server {
     impl Server {
         pub fn bind(path: PathBuf) -> Result<Self> {
             fs::create_dir_all(path.parent().context("socket has no parent")?)?;
+            let lock = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path.with_extension("lock"))
+                .context("opening daemon lock")?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Err(already_running()),
+                Err(fs::TryLockError::Error(error)) => return Err(error).context("locking daemon"),
+            }
             if path.exists() {
                 match UnixStream::connect(&path) {
-                    Ok(_) => anyhow::bail!("wallpaperd is already running"),
+                    Ok(_) => return Err(already_running()),
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -216,6 +229,7 @@ pub mod server {
             listener.set_nonblocking(true)?;
             Ok(Self {
                 listener,
+                _lock: lock,
                 path,
                 clients: BTreeMap::new(),
                 next_id: 1,
@@ -349,6 +363,14 @@ pub mod server {
                 .map(|c| c.accepted + REQUEST_TIMEOUT)
                 .min()
         }
+    }
+
+    fn already_running() -> anyhow::Error {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "wallpaperd is already running",
+        )
+        .into()
     }
 
     impl Drop for Server {

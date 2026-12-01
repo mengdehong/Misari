@@ -2928,6 +2928,59 @@ fn settings(app: &App) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     let interface = settings_section("界面", [settings_row(text("界面缩放").size(14), zoom)]);
 
+    let autostart = match app.autostart {
+        Some(enabled) => switch_row(
+            "登录时启动",
+            enabled,
+            (!app.autostart_saving).then_some(Message::Autostart(!enabled)),
+        ),
+        None => settings_row(text("登录时启动").size(14), muted("—")),
+    };
+    let status: Element<'_, Message> = if app.engine_connected {
+        muted("运行中").into()
+    } else if app.loading {
+        muted("正在启动…").into()
+    } else {
+        row![
+            muted(if app.engine_start_failed {
+                "启动失败"
+            } else {
+                "未运行"
+            }),
+            secondary("启动", Message::RefreshLibrary)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let restarting = matches!(app.active_command.as_ref(), Some(("restart_renderer", _)));
+    let can_restart = app.engine_connected
+        && !app.busy
+        && app.state["outputs"]
+            .as_object()
+            .is_some_and(|outputs| outputs.values().any(|output| output["restartable"] == true));
+    let background = settings_section(
+        "后台引擎",
+        [
+            autostart,
+            settings_row(text("后台服务").size(14), status),
+            settings_row(
+                text("壁纸引擎").size(14),
+                secondary(
+                    if restarting {
+                        "正在重启…"
+                    } else {
+                        "重启"
+                    },
+                    Message::Command("restart_renderer", json!({})),
+                )
+                .on_press_maybe(
+                    can_restart.then(|| Message::Command("restart_renderer", json!({}))),
+                ),
+            ),
+        ],
+    );
+
     let fps = app.current_output()["fps"].as_u64().unwrap_or(30) as u32;
     let mut playback = vec![settings_row(
         text("壁纸帧率（FPS）").size(14),
@@ -2947,7 +3000,8 @@ fn settings(app: &App) -> Element<'_, Message> {
         playback.push(switch_row(
             label,
             enabled,
-            Message::Command("set_policy", json!({key: !enabled})),
+            app.engine_connected
+                .then(|| Message::Command("set_policy", json!({key: !enabled}))),
         ));
     }
 
@@ -2999,7 +3053,8 @@ fn settings(app: &App) -> Element<'_, Message> {
     compatibility.push(switch_row(
         "允许应用壁纸运行 Windows 程序",
         allow_apps,
-        Message::Command("set_policy", json!({"allow_applications": !allow_apps})),
+        app.engine_connected
+            .then(|| Message::Command("set_policy", json!({"allow_applications": !allow_apps}))),
     ));
     let application = &app.state["backends"]["application"];
     if allow_apps
@@ -3012,6 +3067,7 @@ fn settings(app: &App) -> Element<'_, Message> {
     let content = column![
         text("设置").size(28),
         interface,
+        background,
         settings_section("播放与性能", playback),
         steam,
         settings_section("兼容性", compatibility)

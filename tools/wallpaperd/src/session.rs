@@ -40,6 +40,7 @@ struct OutputView {
     kind: Option<catalog::Kind>,
     error: Option<Error>,
     renderer: &'static str,
+    restartable: bool,
     backend: Option<crate::domain::Backend>,
     pointer: crate::domain::PointerScope,
     properties_available: bool,
@@ -68,6 +69,13 @@ struct Pending {
     properties: Resolved,
     rotation: Option<Rotation>,
     history_cursor: Option<usize>,
+    restart: bool,
+}
+
+struct Prepared {
+    output: String,
+    selection: Option<Selection>,
+    properties: Resolved,
 }
 
 struct Control {
@@ -202,6 +210,10 @@ impl Recovery {
 }
 
 impl Output {
+    fn restarting(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.restart)
+    }
+
     fn background_deadline(&self) -> Option<Instant> {
         (self.current.is_some()
             && self.worker.is_some()
@@ -293,6 +305,7 @@ impl Output {
             } else {
                 "stopped"
             },
+            restartable: self.recoverable.is_some(),
             backend: self.runtime.backend,
             pointer: self.runtime.pointer,
             properties_available: self.runtime.properties,
@@ -472,9 +485,19 @@ enum Source {
     Spectrum,
 }
 
-pub fn serve() -> Result<()> {
+pub fn serve(if_needed: bool) -> Result<()> {
     // Bind before starting any renderer, so a second daemon cannot paint the desktop.
-    let server = Server::bind(socket_path())?;
+    let server = match Server::bind(socket_path()) {
+        Err(error)
+            if if_needed
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) =>
+        {
+            return Ok(());
+        }
+        result => result?,
+    };
     let mut desktop = Desktop::connect()?;
     let config = Config::load()?;
     // Evidence stays live so changing a policy never requires a daemon restart.
@@ -1041,10 +1064,14 @@ impl Session {
                 )?;
             }
             "set_policy" => {
-                let policy: crate::store::RuntimePolicy = serde_json::from_value(request.params)
-                    .map_err(|e| Error::new("bad_request", e.to_string()))?;
+                let patch = request.params.as_object().ok_or_else(|| {
+                    Error::new("bad_request", "policy settings must be an object")
+                })?;
                 let mut candidate = self.store.clone();
-                candidate.policy = policy;
+                let mut policy = json!(candidate.policy);
+                policy.as_object_mut().unwrap().extend(patch.clone());
+                candidate.policy = serde_json::from_value(policy)
+                    .map_err(|e| Error::new("bad_request", e.to_string()))?;
                 candidate
                     .save()
                     .map_err(|e| Error::new("save_failed", e.to_string()))?;
@@ -1208,6 +1235,7 @@ impl Session {
                 )?;
                 self.stop_rotation(&outputs);
             }
+            "restart_renderer" => self.restart_renderer(client, &request.params)?,
             "set_playback" => {
                 let outputs = self.targets(&request.params)?;
                 let patch = self.playback_patch(&request.params, &outputs)?;
@@ -1786,48 +1814,118 @@ impl Session {
                 "property updates require a WE scene or web project",
             ));
         }
-        let mut properties = BTreeMap::new();
-        for name in &outputs {
-            let saved = selection
-                .as_ref()
-                .and_then(|s| {
-                    self.outputs[name]
-                        .property_control
-                        .as_ref()
-                        .filter(|c| c.asset_id == s.asset_id)
-                        .map(|c| &c.properties.overrides)
-                        .or_else(|| {
-                            self.store
-                                .outputs
-                                .get(name)
-                                .and_then(|o| o.properties.get(&s.asset_id))
-                        })
-                })
-                .cloned()
-                .unwrap_or_default();
-            properties.insert(name.clone(), schema.resolve(&saved, property_patch)?);
+        let prepared = outputs
+            .into_iter()
+            .map(|name| {
+                let selection = selection.as_ref().map(|selection| Selection {
+                    fit: if configured_fit {
+                        self.config.fit_for(&name)
+                    } else {
+                        selection.fit
+                    },
+                    ..selection.clone()
+                });
+                self.prepare(name, selection, &schema, property_patch)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.start_prepared(client, prepared, transition, patch, false);
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        output: String,
+        selection: Option<Selection>,
+        schema: &Schema,
+        property_patch: &Values,
+    ) -> Result<Prepared, Error> {
+        let saved = selection
+            .as_ref()
+            .and_then(|selection| {
+                self.outputs[&output]
+                    .property_control
+                    .as_ref()
+                    .filter(|control| control.asset_id == selection.asset_id)
+                    .map(|control| &control.properties.overrides)
+                    .or_else(|| {
+                        self.store
+                            .outputs
+                            .get(&output)
+                            .and_then(|saved| saved.properties.get(&selection.asset_id))
+                    })
+            })
+            .cloned()
+            .unwrap_or_default();
+        Ok(Prepared {
+            output,
+            selection,
+            properties: schema.resolve(&saved, property_patch)?,
+        })
+    }
+
+    fn restart_renderer(&mut self, client: u64, params: &Value) -> Result<(), Error> {
+        let mut prepared = Vec::new();
+        for name in self.targets(params)? {
+            let output = &self.outputs[&name];
+            let Some(selection) = output.recoverable.clone() else {
+                continue;
+            };
+            if output.pending.is_some()
+                || output.control.is_some()
+                || output.property_control.is_some()
+                || output
+                    .snapshot_control
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.clients.is_empty())
+            {
+                return Err(Error::new("output_busy", format!("{name} is busy")));
+            }
+            let schema = Schema::load(&selection)?;
+            prepared.push(self.prepare(name, Some(selection), &schema, &Values::new())?);
         }
+        if prepared.is_empty() {
+            self.server.reply(client, &success(Vec::new(), None));
+        } else {
+            self.start_prepared(
+                Some(client),
+                prepared,
+                Transition::Cut,
+                &PlaybackPatch::default(),
+                true,
+            );
+        }
+        Ok(())
+    }
+
+    fn start_prepared(
+        &mut self,
+        client: Option<u64>,
+        prepared: Vec<Prepared>,
+        transition: Transition,
+        patch: &PlaybackPatch,
+        restart: bool,
+    ) {
         let group = self.next_id;
         self.next_id += 1;
         self.groups.insert(
             group,
             Group {
                 client,
-                remaining: outputs.len(),
-                outputs: outputs.clone(),
-                current: selection.as_ref().map(|s| s.asset_id.clone()),
+                remaining: prepared.len(),
+                outputs: prepared.iter().map(|item| item.output.clone()).collect(),
+                current: prepared
+                    .first()
+                    .filter(|_| !restart)
+                    .and_then(|item| item.selection.as_ref().map(|s| s.asset_id.clone())),
                 error: None,
             },
         );
-        for name in outputs {
-            let selection = selection.as_ref().map(|selection| Selection {
-                fit: if configured_fit {
-                    self.config.fit_for(&name)
-                } else {
-                    selection.fit
-                },
-                ..selection.clone()
-            });
+        for Prepared {
+            output: name,
+            selection,
+            properties,
+        } in prepared
+        {
             let playback = patch
                 .update(self.outputs[&name].playback())
                 .expect("validated playback");
@@ -1857,15 +1955,27 @@ impl Session {
                     .contains(&selection.asset_id)
                     .then(|| self.clocks[&selection.asset_id])
             });
-            if selection.is_some() && entry.worker.is_none() {
+            if selection.is_some() && (restart || entry.worker.is_none()) {
                 match Renderer::spawn(&name) {
                     Ok(worker) => {
+                        if restart {
+                            entry.preserve_worker_frame();
+                            entry.snapshot_control = None;
+                            entry.runtime = WorkerRuntime::default();
+                            entry.sent_clocks.clear();
+                        }
                         entry.worker = Some(worker);
                     }
                     Err(error) => {
                         entry.error = Some(Error::new("renderer_failed", error.to_string()));
-                        if entry.recoverable.is_some() {
+                        if entry.recoverable.is_some()
+                            && (entry.worker.is_none() || entry.runtime.failed)
+                        {
                             entry.recovery.schedule(Instant::now());
+                        } else if restart {
+                            entry
+                                .watchdog
+                                .accepted(entry.runtime.active, Instant::now());
                         }
                         let error = entry.error.clone().unwrap();
                         self.complete(group, Err(error));
@@ -1885,9 +1995,10 @@ impl Session {
                 deadline: Instant::now()
                     + Duration::from_secs(if selection.is_some() { 60 } else { 10 }),
                 playback,
-                properties: properties.remove(&name).unwrap(),
+                properties,
                 rotation: None,
                 history_cursor: None,
+                restart,
             });
 
             let effective = entry.effective(playback, self.policy);
@@ -1919,7 +2030,6 @@ impl Session {
             }
             self.dirty = true;
         }
-        Ok(())
     }
 
     fn worker_reply(&mut self, name: &str, reply: WorkerReply) {
@@ -2103,7 +2213,9 @@ impl Session {
             if let Some(settings) = pending.rotation {
                 saved.rotation = settings;
             }
-            if let Some(current) = &entry.current {
+            if !pending.restart
+                && let Some(current) = &entry.current
+            {
                 let runtime = self.rotations.entry(name.into()).or_default();
                 if source_changed {
                     *runtime = RotationRuntime::default();
@@ -2140,7 +2252,9 @@ impl Session {
             self.save_needed = true;
             Ok(())
         } else {
-            if pending.selection.is_some() && entry.current.is_some() {
+            if pending.restart {
+                entry.worker = None;
+            } else if pending.selection.is_some() && entry.current.is_some() {
                 entry.watchdog.accepted(
                     entry.runtime.active && !entry.runtime.failed,
                     Instant::now(),
@@ -2151,7 +2265,7 @@ impl Session {
                 .unwrap_or_else(|| Error::new("load_failed", "content loading failed")))
         };
         entry.error = result.as_ref().err().cloned();
-        if (entry.runtime.failed || result.is_err() && entry.current.is_none())
+        if (entry.runtime.failed || result.is_err() && (pending.restart || entry.current.is_none()))
             && entry.recoverable.is_some()
         {
             entry.recovery.schedule(Instant::now());
@@ -2479,7 +2593,10 @@ impl Session {
         let due: Vec<_> = self
             .rotations
             .iter()
-            .filter(|(_, r)| r.due.is_some_and(|d| d <= Instant::now()))
+            .filter(|(name, runtime)| {
+                !self.outputs[*name].restarting()
+                    && runtime.due.is_some_and(|due| due <= Instant::now())
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
@@ -2533,7 +2650,12 @@ impl Session {
                     .values()
                     .filter_map(Output::background_deadline),
             )
-            .chain(self.rotations.values().filter_map(|r| r.due))
+            .chain(
+                self.rotations
+                    .iter()
+                    .filter(|(name, _)| !self.outputs[*name].restarting())
+                    .filter_map(|(_, runtime)| runtime.due),
+            )
             .chain(self.outputs.values().filter_map(|o| o.recovery.due))
             .chain(
                 self.outputs
@@ -3614,6 +3736,7 @@ mod tests {
             properties: Resolved::default(),
             rotation: None,
             history_cursor: None,
+            restart: false,
         });
         let pause = PlaybackPatch {
             paused: Some(true),

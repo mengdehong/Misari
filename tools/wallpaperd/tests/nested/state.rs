@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+#[ignore = "requires a Wayland session and WALLPAPERD_TEST_NIRI"]
+fn policy_updates_preserve_other_settings() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixStream,
+    };
+
+    let rig = Rig::new();
+    for patch in [
+        r#"{"pause_on_battery":true}"#,
+        r#"{"mute_on_other_audio":false}"#,
+    ] {
+        let mut client =
+            UnixStream::connect(rig.root().join("run/misari/wallpaperd.sock")).unwrap();
+        writeln!(
+            client,
+            r#"{{"api":1,"method":"set_policy","params":{patch}}}"#
+        )
+        .unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&response).unwrap()["ok"],
+            true
+        );
+    }
+    let status = rig.ok(&["status"]);
+    assert_eq!(status["state"]["policy_settings"]["pause_on_battery"], true);
+    assert_eq!(
+        status["state"]["policy_settings"]["mute_on_other_audio"],
+        false
+    );
+}
+
+#[test]
+#[ignore = "requires a Wayland session and WALLPAPERD_TEST_NIRI"]
+fn restart_engine_restores_wallpaper_and_leaves_released_output_empty() {
+    let mut rig = Rig::new();
+    let image = rig.root().join("blue.png");
+    RgbaImage::from_pixel(8, 8, Rgba([0, 0, 255, 255]))
+        .save(&image)
+        .unwrap();
+    rig.set(&image, "cut", 24);
+    rig.ok(&["pause", "--output", "winit"]);
+    let before = rig.ok(&["status"])["state"]["outputs"]["winit"].clone();
+    assert_eq!(
+        rig.ok(&["restart-engine", "--output", "winit"])["output"],
+        "winit"
+    );
+    let after = &rig.ok(&["status"])["state"]["outputs"]["winit"];
+    assert_ne!(before["revision"], after["revision"]);
+    for key in ["current", "fit", "paused", "fps"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    rig.wait_corner([0, 0, 255]);
+    rig.ok(&["release"]);
+    assert_eq!(
+        rig.ok(&["restart-engine"])["outputs"],
+        serde_json::json!([])
+    );
+    assert!(rig.ok(&["status"])["state"]["outputs"]["winit"]["current"].is_null());
+}
+
+#[test]
 #[ignore = "requires headless Weston and WALLPAPERD_TEST_NIRI"]
 fn static_shm_snapshot_transition_and_worker_recovery() {
     let mut rig = Rig::new();

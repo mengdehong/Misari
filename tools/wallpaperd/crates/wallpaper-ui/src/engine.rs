@@ -7,6 +7,7 @@ use std::{
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -181,11 +182,83 @@ fn home() -> PathBuf {
 }
 
 fn ui_scale_path() -> PathBuf {
+    config_dir().join("misari/wallpaper-ui-scale")
+}
+
+fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
-        .join("misari/wallpaper-ui-scale")
+}
+
+fn autostart_path() -> PathBuf {
+    config_dir().join("autostart/io.misari.wallpaper-background.desktop")
+}
+
+fn service_autostart_enabled() -> bool {
+    capture(
+        Command::new("systemctl").args(["--user", "is-enabled", "wallpaperd.service"]),
+        Duration::from_secs(2),
+    )
+    .is_ok_and(|output| output.trim_ascii() == b"enabled")
+}
+
+pub fn autostart_enabled() -> bool {
+    autostart_path().is_file() || service_autostart_enabled()
+}
+
+pub fn set_autostart(enabled: bool) -> Result<bool, String> {
+    let path = autostart_path();
+    if enabled {
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let executable = executable
+            .to_str()
+            .filter(|path| !path.contains(['=', '\n', '\r']))
+            .ok_or("程序路径无法写入登录启动项。")?;
+        let executable = executable
+            .replace('\\', r"\\\\")
+            .replace('"', r#"\\""#)
+            .replace('`', r"\\`")
+            .replace('$', r"\\$")
+            .replace('%', "%%")
+            .replace('\t', r"\t");
+        fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
+        let temporary = path.with_extension("tmp");
+        fs::write(
+            &temporary,
+            format!("[Desktop Entry]\nType=Application\nName=Misari Wallpaper Background\nExec=\"{executable}\" autostart\n"),
+        )
+        .and_then(|()| fs::rename(temporary, path))
+        .map_err(|error| format!("无法保存登录启动项：{error}"))?;
+    } else {
+        if service_autostart_enabled() {
+            capture(
+                Command::new("systemctl").args([
+                    "--user",
+                    "--no-reload",
+                    "disable",
+                    "wallpaperd.service",
+                ]),
+                Duration::from_secs(5),
+            )
+            .map_err(|error| format!("无法关闭旧壁纸服务的登录启动：{error}"))?;
+            if service_autostart_enabled() {
+                return Err("旧壁纸服务仍由系统启用。".into());
+            }
+        }
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("无法删除登录启动项：{error}")),
+        }
+    }
+    // A user manager can survive logout and cache its generated XDG units.
+    let _ = capture(
+        Command::new("systemctl").args(["--user", "daemon-reload"]),
+        Duration::from_secs(5),
+    );
+    Ok(enabled)
 }
 
 pub fn load_ui_scale() -> u16 {
@@ -231,6 +304,8 @@ fn connect(start: bool) -> Result<UnixStream, String> {
         std::env::current_exe().map_err(|error| format!("无法定位 wallpaperd：{error}"))?;
     let mut child = Command::new(executable)
         .arg("serve")
+        .arg("--if-needed")
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -244,7 +319,11 @@ fn connect(start: bool) -> Result<UnixStream, String> {
             });
             return Ok(stream);
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .filter(|status| !status.success())
+        {
             return Err(format!(
                 "壁纸服务启动失败（{status}）。请在诊断中检查 Wayland 会话与播放组件。"
             ));
@@ -294,14 +373,18 @@ fn read_response(reader: impl Read) -> Result<Value, String> {
 
 /// Requests are bounded and must run outside the UI thread.
 pub fn request(method: &str, params: Value) -> Result<Value, String> {
-    exchange(method, params, true)
+    exchange(method, params, method != "restart_renderer")
+}
+
+pub fn status() -> Result<Value, String> {
+    exchange("get", json!({}), false)
 }
 
 fn exchange(method: &str, params: Value, start: bool) -> Result<Value, String> {
     let bytes = frame(method, params)?;
     let mut stream = connect(start)?;
     stream
-        .set_read_timeout(Some(if method == "apply" {
+        .set_read_timeout(Some(if matches!(method, "apply" | "restart_renderer") {
             Duration::from_secs(70)
         } else {
             TIMEOUT
@@ -714,7 +797,7 @@ fn prepare_thumbnail(path: &Path) -> Result<PathBuf, String> {
 
 /// Read-only diagnostics deliberately do not auto-start or alter the daemon.
 pub fn diagnose() -> Value {
-    let response = exchange("get", json!({}), false);
+    let response = status();
     json!({"application":"Misari","socket":socket_path(),"daemon_executable":std::env::current_exe().ok(),
         "wayland_display":std::env::var("WAYLAND_DISPLAY").ok(),
         "session_type":std::env::var("XDG_SESSION_TYPE").ok(),
