@@ -26,7 +26,7 @@
 
 从 [GitHub Releases](https://github.com/mengdehong/Misari/releases) 下载 wallpaperd 的 Arch Linux 64 位安装包，其中包含壁纸管理器和网页壁纸运行库。安装后可从应用菜单打开 Misari Wallpapers。
 
-从源码安装 Misari 和 wallpaperd 的完整版本，在仓库根目录运行 `./install.sh`。如果只需要 wallpaperd 后台服务，可以单独编译并安装：
+从源码安装 Misari 和 wallpaperd 的完整版本，在仓库根目录运行 `./install.sh`。默认安装 release 版本，需要 `strip` 或 `llvm-strip` 移除 `libcef.so` 的调试信息。只安装 wallpaperd 后台服务时，可以单独编译并安装：
 
 ```sh
 cd tools/wallpaperd
@@ -99,7 +99,7 @@ wallpaperd release --output DP-1
 
 ## 找到并使用你的壁纸
 
-安装了带 `ui` 功能的版本时，可以运行 `wallpaperd ui` 打开壁纸库。
+在 niri 的 Wayland 会话中运行 `wallpaperd ui`，即可打开基于 GPUI 的壁纸库。此命令需要带 `ui` 功能的版本。
 
 ![已导入的场景、视频和网页壁纸，以及选中项目的详情](../../docs/screenshots/wallpaper-library.png)
 
@@ -226,6 +226,7 @@ void mainImage(out vec4 color, in vec2 fragCoord) {
 
 ## 常见问题
 
+- **壁纸库的键盘或输入法失灵**。如果搭配尚未内置 wallpaperd 输入兼容设置的旧版 Misari niri，在 niri 配置的 `agent` 块中加入 `hide-seat-from "wallpaperd"`，然后重新打开壁纸库。
 - **`set` 提示连接失败**：打开设置检查后台状态，或在图形会话的终端运行 `wallpaperd serve` 查看启动错误。由 systemd 托管时，也可用 `journalctl --user -u wallpaperd -e` 查看日志。
 - **视频无法播放**：确认系统已安装 `libmpv`（`libmpv.so.2`）。
 - **转场/shader/WE scene 不工作**：需要 EGL 1.5 与 GLES 3，检查显卡驱动。
