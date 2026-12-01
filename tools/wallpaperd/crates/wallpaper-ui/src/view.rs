@@ -2393,7 +2393,9 @@ impl View<'_, '_> {
                 ));
         }
         let jobs = array(&app.service["jobs"]);
-        if jobs.is_empty() {
+        if app.service.is_null() && app.service_polling {
+            content = content.child(muted("正在读取下载队列…"));
+        } else if jobs.is_empty() {
             content = content.child(self.empty(
                 "下载队列很安静",
                 "在创意工坊选择喜欢的作品，点击「下载 / 更新」。",
@@ -2959,6 +2961,8 @@ impl View<'_, '_> {
             .child(text(
                 if account["logged_in"] == true {
                     format!("已连接 · {}", strv(account, "name"))
+                } else if app.service.is_null() && app.service_polling {
+                    "正在连接 Steam…".into()
                 } else {
                     "未连接".into()
                 },

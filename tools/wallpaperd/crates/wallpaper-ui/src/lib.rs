@@ -52,6 +52,10 @@ impl Page {
         matches!(self, Self::Discover | Self::Workshop)
     }
 
+    fn shows_steam(self) -> bool {
+        self.is_remote() || matches!(self, Self::Downloads | Self::Settings)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Library => "我的壁纸",
@@ -137,7 +141,7 @@ enum Message {
     DeletePreset(String),
     Service(Value),
     ServiceDone(String, u64, Result<Value, String>),
-    ServicePoll(Result<Value, String>),
+    ServicePoll(Result<Option<Value>, String>),
     ExploreLoaded(Result<Value, String>),
     ThumbnailLoaded(u64, String, Option<Preview>),
     SizeLoaded(u64, String, Option<u64>),
@@ -331,7 +335,7 @@ impl Effects {
 impl App {
     fn new(page: Option<&str>) -> (Self, Effects) {
         let page = page.and_then(Page::from_name).unwrap_or(Page::Library);
-        let app = Self {
+        let mut app = Self {
             page,
             catalog: vec![],
             filtered_catalog: std::cell::OnceCell::new(),
@@ -403,6 +407,7 @@ impl App {
             schedule_start: "08:00".into(),
             schedule_end: "23:00".into(),
         };
+        let status = app.service_status_task();
         (
             app,
             Effects::batch([
@@ -412,10 +417,7 @@ impl App {
                 } else {
                     Effects::none()
                 },
-                Effects::perform(
-                    blocking(|| services::execute(json!({"action":"status"}))),
-                    Message::ServicePoll,
-                ),
+                status,
             ]),
         )
     }
@@ -750,6 +752,17 @@ impl App {
             Message::ServiceDone(kind.clone(), revision, v)
         })
     }
+    fn service_status_task(&mut self) -> Effects {
+        if self.service_polling {
+            return Effects::none();
+        }
+        self.service_polling = true;
+        let visible = self.page.shows_steam();
+        Effects::perform(
+            blocking(move || services::poll(visible)),
+            Message::ServicePoll,
+        )
+    }
     fn search_task(&mut self) -> Effects {
         self.search_revision += 1;
         self.remote_load = RemoteLoad::Searching;
@@ -1043,9 +1056,14 @@ impl App {
                     return search;
                 }
                 self.sort = "名称 A–Z".into();
-                if page == Page::Settings && self.autostart.is_none() && !self.autostart_saving {
-                    self.autostart_saving = true;
-                    return autostart_task();
+                if page.shows_steam() {
+                    let status = self.service_status_task();
+                    if page == Page::Settings && self.autostart.is_none() && !self.autostart_saving
+                    {
+                        self.autostart_saving = true;
+                        return Effects::batch([status, autostart_task()]);
+                    }
+                    return status;
                 }
             }
 
@@ -1217,17 +1235,8 @@ impl App {
                     tasks.push(Effects::perform(blocking(engine::status), Message::Polled));
                 }
 
-                if !self.service_polling && !self.service_busy {
-                    self.service_polling = true;
-                    tasks.push(Effects::perform(
-                        blocking(|| {
-                            services::execute(json!({
-                            "action":"status"
-                            }
-                            ))
-                        }),
-                        Message::ServicePoll,
-                    ));
+                if !self.service_busy {
+                    tasks.push(self.service_status_task());
                 }
 
                 return Effects::batch(tasks);
@@ -1803,7 +1812,7 @@ impl App {
             Message::ServicePoll(result) => {
                 self.service_polling = false;
                 match result {
-                    Ok(v) => {
+                    Ok(Some(v)) => {
                         let finished = |v: &Value| {
                             array(&v["jobs"])
                                 .iter()
@@ -1820,6 +1829,8 @@ impl App {
                     Err(e) => {
                         self.service["account"]["error"] = json!(e);
                     }
+                    Ok(None) if self.page.shows_steam() => return self.service_status_task(),
+                    Ok(None) => {}
                 }
             }
 

@@ -29,6 +29,20 @@ struct Message {
     reply: mpsc::Sender<Reply>,
 }
 static WORKER: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
+static STARTUP_QUEUE_NEEDS_WORKER: OnceLock<bool> = OnceLock::new();
+
+pub fn poll(visible: bool) -> Result<Option<Value>, String> {
+    if !visible
+        && WORKER.get().is_none()
+        && !*STARTUP_QUEUE_NEEDS_WORKER.get_or_init(|| {
+            read_jobs(&queue_path())
+                .map_or(true, |jobs| jobs.iter().any(Job::needs_background_worker))
+        })
+    {
+        return Ok(None);
+    }
+    execute(json!({"action":"status"})).map(Some)
+}
 
 /// All SDK calls stay on one worker. Call from an asynchronous UI task.
 pub fn execute(action: Value) -> Reply {
@@ -134,6 +148,15 @@ struct Job {
     account_id: String,
     #[serde(default)]
     needs_update: bool,
+}
+
+impl Job {
+    fn needs_background_worker(&self) -> bool {
+        !matches!(
+            self.status.as_str(),
+            "completed" | "installed" | "update_available" | "cancelled" | "error"
+        )
+    }
 }
 
 fn observe_completed(job: &mut Job, state: ItemState) -> bool {
@@ -1950,6 +1973,27 @@ mod tests {
         .unwrap();
         assert!(read_jobs(&path).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saved_jobs_that_need_a_background_worker() {
+        for (status, needs_worker) in [
+            ("queued", true),
+            ("downloading", true),
+            ("updating", true),
+            ("paused", true),
+            ("unknown", true),
+            ("completed", false),
+            ("installed", false),
+            ("update_available", false),
+            ("cancelled", false),
+            ("error", false),
+        ] {
+            let job: Job =
+                serde_json::from_value(json!({"id":"1","title":"Wallpaper","status":status}))
+                    .unwrap();
+            assert_eq!(job.needs_background_worker(), needs_worker, "{status}");
+        }
     }
 
     #[test]
