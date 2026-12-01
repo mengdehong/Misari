@@ -26,7 +26,6 @@ if [[ $pkgname != wallpaperd ]]; then
   conflicts=('wallpaperd')
 fi
 makedepends=('git' 'rust>=1.96' 'pkgconf' 'python' 'cmake' 'ninja')
-# Keep the prebuilt CEF libraries intact; Cargo strips the application debug info.
 # Cargo controls Rust LTO; GCC LTO objects cannot be linked by rustc's lld.
 options=('!debug' '!strip' '!lto')
 _cef_archive='cef_binary_154.0.33+ga03e714+chromium-154.0.8037.94_linux64_minimal'
@@ -142,17 +141,27 @@ package() {
   local checkout="$srcdir/$_srcname"
   local release="$srcdir/target-wallpaperd/release"
   local runtime="$pkgdir/usr/lib/wallpaperd/web"
-  local cef="$release" steam
+  local cef="$release" steam library
   if [[ ! -f "$cef/libcef.so" ]]; then
     cef="$release/build"
   fi
   steam=$(find "$release/build" -path '*/out/libsteam_api.so' -print -quit)
   install -Dm755 "$release/wallpaperd" "$pkgdir/usr/bin/wallpaperd"
   install -Dm755 "$steam" "$pkgdir/usr/lib/wallpaperd/libsteam_api.so"
-  install -d "$runtime"
-  cp -a "$cef"/lib*.so* "$cef"/*.pak "$cef"/*.bin \
+  install -d "$runtime" || return
+  for library in "$cef"/lib*.so*; do
+    case ${library##*/} in
+      libcef.so)
+        strip --strip-debug -o "$runtime/libcef.so" "$library" || return
+        ;;
+      *)
+        cp -a "$library" "$runtime/" || return
+        ;;
+    esac
+  done
+  cp -a "$cef"/*.pak "$cef"/*.bin \
     "$cef"/*.dat "$cef"/*.json "$cef/locales" \
-    "$cef/LICENSE.txt" "$cef/CREDITS.html" "$runtime/"
+    "$cef/LICENSE.txt" "$cef/CREDITS.html" "$runtime/" || return
   install -m755 "$cef/chrome-sandbox" "$runtime/chrome-sandbox"
 
   install -Dm644 "$checkout/packaging/misari-wallpaper.desktop" \
