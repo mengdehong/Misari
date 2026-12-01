@@ -7,7 +7,10 @@ use std::{
     os::{fd::RawFd, unix::net::UnixStream},
     path::Path,
     ptr::{self, NonNull},
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 type Ptr = *mut c_void;
@@ -61,6 +64,8 @@ pub struct Frame {
     pub modifier: u64,
     pub planes: Vec<Plane>,
     _buffer: Reference,
+    // The buffer returns to GStreamer before its permit is released.
+    _permit: Option<Arc<Permit>>,
 }
 
 // The only foreign state is an immutable GstBuffer with thread-safe reference counting.
@@ -131,7 +136,9 @@ impl Video {
         };
         let description = CString::new(format!(
             "filesrc name=source ! qtdemux name=demux demux.video_0 ! h264parse ! {decoder} name=decoder ! \
-             capsfilter name=decoder_caps ! {rate_stage}clocksync name=pace sync=false ! {vpp} name=vpp ! \
+             capsfilter name=decoder_caps ! {rate_stage}\
+             queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
+             clocksync name=pace sync=false ! {vpp} name=vpp ! \
              appsink name=sink max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false sync=false"
         ))?;
         // SAFETY: the pipeline starts in NULL and owns all elements named in the description.
@@ -182,6 +189,7 @@ impl Video {
             let signals = Arc::new(Signals {
                 api,
                 format,
+                budget: nv12_bt601.then(|| Arc::new(Budget::default())),
                 wake: Wake {
                     socket: wake.try_clone()?,
                     render: AtomicBool::new(false),
@@ -189,13 +197,13 @@ impl Video {
                 pending: Mutex::default(),
             });
             if nv12_bt601 {
-                let src = api.pad(&decoder, c"src")?;
+                let input = api.pad(&vpp, c"sink")?;
                 for (kind, callback) in [
-                    (EVENT_DOWNSTREAM, decoder_caps_event as ProbeCallback),
-                    (BUFFER, decoder_frame),
+                    (EVENT_DOWNSTREAM, input_caps_event as ProbeCallback),
+                    (BUFFER, vpp_input),
                 ] {
                     (api.gst_pad_add_probe)(
-                        src.ptr(),
+                        input.ptr(),
                         kind,
                         callback,
                         Signals::context(&signals),
@@ -393,6 +401,9 @@ impl Video {
     }
 
     fn set_state(&self, state: i32) -> Result<()> {
+        if let Some(budget) = &self.signals.budget {
+            budget.set_playing(false);
+        }
         // SAFETY: the pipeline reference is valid for the complete state transition.
         let api = self.signals.api;
         let result = unsafe {
@@ -415,6 +426,11 @@ impl Video {
                     .as_deref()
                     .unwrap_or("state change failed")
             );
+        }
+        if state == STATE_PLAYING
+            && let Some(budget) = &self.signals.budget
+        {
+            budget.set_playing(true);
         }
         Ok(())
     }
@@ -440,6 +456,8 @@ impl Video {
         if self.playing {
             self.set_state(STATE_PAUSED)?;
             self.playing = false;
+        } else if let Some(budget) = &self.signals.budget {
+            budget.set_playing(false);
         }
         let previous = self.signals.pending.lock().unwrap().frame.take();
         drop(previous);
@@ -464,6 +482,9 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        if let Some(budget) = &self.signals.budget {
+            budget.set_playing(false);
+        }
         // SAFETY: stop the pipeline before releasing it. Each callback owns a Signals reference.
         unsafe {
             (self.signals.api.gst_element_set_state)(self.pipeline.ptr(), STATE_NULL);
@@ -506,9 +527,87 @@ struct Pending {
     input_size: Option<[u32; 2]>,
 }
 
+#[derive(Default)]
+struct Budget {
+    playing: AtomicBool,
+    held: AtomicUsize,
+    pressure_since: AtomicU64,
+    permits: Mutex<Vec<(usize, Weak<Permit>)>>,
+    released: Condvar,
+}
+
+impl Budget {
+    fn set_playing(&self, playing: bool) {
+        let _permits = self.permits.lock().unwrap();
+        self.pressure_since.store(0, Ordering::Release);
+        self.playing.store(playing, Ordering::Release);
+        self.released.notify_one();
+    }
+
+    fn permit(self: &Arc<Self>, buffer: Ptr) -> Arc<Permit> {
+        // Appsink can return the same live buffer for preroll and playback.
+        let id = buffer as usize;
+        let mut permits = self.permits.lock().unwrap();
+        permits.retain(|(_, permit)| permit.strong_count() != 0);
+        if let Some(permit) = permits
+            .iter()
+            .filter(|(key, _)| *key == id)
+            .find_map(|(_, permit)| permit.upgrade())
+        {
+            return permit;
+        }
+        self.held.fetch_add(1, Ordering::AcqRel);
+        let permit = Arc::new(Permit(self.clone()));
+        permits.push((id, Arc::downgrade(&permit)));
+        permit
+    }
+
+    fn skip(&self) -> bool {
+        let full =
+            || self.playing.load(Ordering::Acquire) && self.held.load(Ordering::Acquire) >= 2;
+        if !full() {
+            return false;
+        }
+        let (permits, _) = self
+            .released
+            .wait_timeout_while(
+                self.permits.lock().unwrap(),
+                std::time::Duration::from_millis(6),
+                |_| full(),
+            )
+            .unwrap();
+        drop(permits);
+        if !full() {
+            return false;
+        }
+        let since = self.pressure_since.load(Ordering::Acquire);
+        let now = clock::now();
+        if since != 0 && now.saturating_sub(since) < 250_000_000 {
+            return true;
+        }
+        // Admit one frame after each stall interval. A concurrent release also admits the frame.
+        self.pressure_since
+            .compare_exchange(since, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && since == 0
+    }
+}
+
+struct Permit(Arc<Budget>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let _permits = self.0.permits.lock().unwrap();
+        self.0.held.fetch_sub(1, Ordering::AcqRel);
+        self.0.pressure_since.store(0, Ordering::Release);
+        self.0.released.notify_one();
+    }
+}
+
 struct Signals {
     api: &'static Api,
     format: (u32, u64),
+    budget: Option<Arc<Budget>>,
     wake: Wake,
     pending: Mutex<Pending>,
 }
@@ -618,6 +717,7 @@ impl Signals {
                 modifier,
                 planes,
                 _buffer: api.mini((api.gst_mini_object_ref)(buffer)).unwrap(),
+                _permit: self.budget.as_ref().map(|budget| budget.permit(buffer)),
             });
             Ok(Packet {
                 frame,
@@ -752,7 +852,7 @@ extern "C" fn decoder_allocation<const WITH_RATE: bool>(_pad: Ptr, info: Ptr, co
     PROBE_OK
 }
 
-extern "C" fn decoder_caps_event(_pad: Ptr, info: Ptr, context: Ptr) -> i32 {
+extern "C" fn input_caps_event(_pad: Ptr, info: Ptr, context: Ptr) -> i32 {
     // SAFETY: the pad owns a Signals reference and the serialized event owns its caps.
     unsafe {
         let signals = &*context.cast::<Signals>();
@@ -785,10 +885,10 @@ extern "C" fn decoder_caps_event(_pad: Ptr, info: Ptr, context: Ptr) -> i32 {
     PROBE_OK
 }
 
-extern "C" fn decoder_frame(_pad: Ptr, info: Ptr, context: Ptr) -> i32 {
+extern "C" fn vpp_input(_pad: Ptr, info: Ptr, context: Ptr) -> i32 {
     // SAFETY: the buffer probe owns a Signals reference and keeps the buffer and its metadata live.
+    let signals = unsafe { &*context.cast::<Signals>() };
     unsafe {
-        let signals = &*context.cast::<Signals>();
         let api = signals.api;
         let buffer = (api.gst_pad_probe_info_get_buffer)(info);
         if buffer.is_null() {
@@ -804,7 +904,11 @@ extern "C" fn decoder_frame(_pad: Ptr, info: Ptr, context: Ptr) -> i32 {
             return PROBE_DROP;
         }
     }
-    PROBE_OK
+    if signals.budget.as_ref().is_some_and(|budget| budget.skip()) {
+        PROBE_DROP
+    } else {
+        PROBE_OK
+    }
 }
 
 struct Reference {
