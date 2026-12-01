@@ -450,6 +450,13 @@ impl Content {
             }
     }
 
+    pub fn particle_prewarm_time(&self) -> Option<f32> {
+        match &self.engine {
+            Engine::RustScene { renderer, .. } => renderer.particle_prewarm_time(),
+            _ => None,
+        }
+    }
+
     pub fn target(&self) -> &Target {
         self.target.as_ref().expect("offscreen frame rendered")
     }
@@ -464,7 +471,7 @@ impl Content {
             "failed engine has no owned snapshot"
         );
         if self.dynamic() && self.target.is_none() {
-            self.render_to(gpu, false, true)?;
+            self.render_to(gpu, false, true, None)?;
         }
         Ok(())
     }
@@ -477,7 +484,7 @@ impl Content {
         let transient = self.dynamic() && self.target.is_none();
         if self.dynamic() {
             self.poll()?;
-            self.render_to(gpu, false, true)?;
+            self.render_to(gpu, false, true, None)?;
         }
         let image = gpu.read_image(self.target());
         if transient {
@@ -495,23 +502,34 @@ impl Content {
     pub fn resized(&mut self) {
         if !self.failed && self.dynamic() {
             self.target = None;
+            self.ready = false;
             self.dirty = true;
         }
     }
 
     pub fn render(&mut self, gpu: &Gpu) -> Result<bool> {
-        self.render_to(gpu, false, false)
+        self.render_to(gpu, false, false, None)
+    }
+
+    pub fn retry_particle_prewarm(&mut self, gpu: &Gpu, scene_time: f32) -> Result<bool> {
+        self.render_to(gpu, false, false, Some(scene_time))
     }
 
     pub fn render_direct(&mut self, gpu: &Gpu, force: bool) -> Result<bool> {
-        let changed = self.render_to(gpu, true, force)?;
+        let changed = self.render_to(gpu, true, force, None)?;
         if changed {
             self.target = None;
         }
         Ok(changed)
     }
 
-    fn render_to(&mut self, gpu: &Gpu, direct: bool, force: bool) -> Result<bool> {
+    fn render_to(
+        &mut self,
+        gpu: &Gpu,
+        direct: bool,
+        force: bool,
+        scene_time: Option<f32>,
+    ) -> Result<bool> {
         if self.failed {
             return Ok(false);
         }
@@ -541,7 +559,7 @@ impl Content {
                     [gpu.size.width, gpu.size.height],
                     fbo,
                     *fit,
-                    clock.elapsed().as_secs_f32(),
+                    scene_time.unwrap_or_else(|| clock.elapsed().as_secs_f32()),
                 );
                 gpu.reset();
                 result?;
