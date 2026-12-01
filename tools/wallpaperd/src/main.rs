@@ -160,6 +160,8 @@ enum Command {
     },
     Subscribe,
     #[command(hide = true)]
+    ProbeMpv,
+    #[command(hide = true)]
     RenderWorker {
         #[arg(long)]
         output: String,
@@ -209,6 +211,10 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "ui")]
         Command::Ui { page, diagnose } => Ok(wallpaper_ui::run(page, diagnose)?),
+        Command::ProbeMpv => {
+            println!("{}", wallpaper_media::capability());
+            Ok(())
+        }
         Command::RenderWorker { output } => {
             // This is a fresh child entry, before any application threads/CEF initialization.
             unsafe {

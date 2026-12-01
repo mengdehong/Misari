@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
     os::unix::net::UnixStream,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -722,6 +723,32 @@ pub fn serve(if_needed: bool) -> Result<()> {
     }
 }
 
+fn mpv_capability() -> &'static Value {
+    static CAPABILITY: OnceLock<Value> = OnceLock::new();
+
+    // The test harness has no CLI entry point for the probe.
+    #[cfg(test)]
+    let probe = wallpaper_media::capability;
+    #[cfg(not(test))]
+    let probe = || {
+        probe_mpv().unwrap_or_else(|error| {
+            json!({"available":false,"error":format!("{error:#}"),"content":["video","wallpaper_media"]})
+        })
+    };
+    CAPABILITY.get_or_init(probe)
+}
+
+#[cfg(not(test))]
+fn probe_mpv() -> Result<Value> {
+    let executable = std::env::current_exe().context("locating wallpaperd for the libmpv probe")?;
+    let output = std::process::Command::new(executable)
+        .arg("probe-mpv")
+        .output()
+        .context("running the libmpv probe")?;
+    anyhow::ensure!(output.status.success(), "libmpv probe: {}", output.status);
+    serde_json::from_slice(&output.stdout).context("reading the libmpv probe result")
+}
+
 impl Session {
     fn power_changed(&mut self, power: crate::policy::power::Snapshot) {
         if power != self.power {
@@ -761,12 +788,13 @@ impl Session {
             library: &'a crate::library::Library,
             rotations: BTreeMap<&'a str, Value>,
         }
+        let mpv = mpv_capability();
         serde_json::to_value(Snapshot {
             api: domain::API,
             backends: json!({
                 "application": crate::application::capability(),
                 "image": {"available":true,"content":["image"],"frame_output":["texture","shm"]},
-                "libmpv": wallpaper_media::capability(),
+                "libmpv": mpv,
                 "cef": crate::web::capability(),
                 "shader": {"available":true,"requires":"EGL/GLES 3","content":["shader"],"pause":true,"fps_limit":true,"input":true},
                 "rust_scene": {
@@ -778,7 +806,7 @@ impl Session {
                     "pause":true,"fps_limit":true,"frame_output":["texture"]
                 },
                 // Keep the legacy capability key for API 1 clients.
-                "we": {"available":false,"content":["we_scene"],"video_available":wallpaper_media::capability()["available"],"video_backend":"libmpv","properties":false,"input":false,"synchronized_playback":false,"media":false,"error":"native WE backend has been removed; use rust_scene"},
+                "we": {"available":false,"content":["we_scene"],"video_available":mpv["available"],"video_backend":"libmpv","properties":false,"input":false,"synchronized_playback":false,"media":false,"error":"native WE backend has been removed; use rust_scene"},
                 "coverage_pause": {"available":false,"reason":"niri IPC does not report opaque coverage"}
             }),
             session_policy: self.policy,
