@@ -1573,11 +1573,14 @@ impl Presenter {
         let frame_ready = matches!(self.frame_callback, FrameCallback::Ready);
         let render = (work && frame_ready).then(|| self.last_presented + self.interval());
         let now = Instant::now();
-        let candidate = self
+        let candidate = match self
             .switch
             .pending()
             .and_then(|p| p.frame_work(frame_ready, now))
-            .map(|(deadline, _)| deadline);
+        {
+            Some((_, CandidateFrame::RetryParticles(_))) => return 0,
+            work => work.map(|(deadline, _)| deadline),
+        };
         let throttle = match self.frame_callback {
             FrameCallback::Waiting(start) if !self.throttled && active => {
                 Some(start + CALLBACK_STALL)
