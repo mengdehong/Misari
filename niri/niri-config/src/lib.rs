@@ -1856,10 +1856,6 @@ mod tests {
             },
             agent: Agent {
                 off: false,
-                hide_seat_from: [
-                    "foo",
-                    "bar",
-                ],
             },
             window_rules: [
                 WindowRule {
