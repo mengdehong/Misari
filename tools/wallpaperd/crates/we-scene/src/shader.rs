@@ -6,6 +6,8 @@ use std::{
     collections::{BTreeMap, HashSet},
 };
 
+mod shaderc;
+
 /// Shader inputs are determined by the rendering path, never by injected JSON keys.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MaterialDomain {
@@ -389,31 +391,24 @@ fn lower_with_compiler(
         compile::{CompilableTarget, glsl::GlslVersion},
         targets::Glsl,
     };
-    let mut options = shaderc::CompileOptions::new()?;
-    options.set_target_env(
-        shaderc::TargetEnv::OpenGL,
-        shaderc::EnvVersion::OpenGL4_5 as u32,
-    );
-    options.set_auto_bind_uniforms(true);
-    options.set_auto_map_locations(true);
+    let compilation = compiler.opengl()?;
     let source = compat::identifiers(&compat::directives(source));
-    let preprocessed = compiler
-        .preprocess(&source, "we.glsl", "main", Some(&options))
-        .map_err(|e| shader_error(e, &source))?;
-    let source = hoist_uniforms(&preprocessed.as_text());
-    let binary =
-        match compiler.compile_into_spirv(&source, stage, "we.glsl", "main", Some(&options)) {
-            Ok(binary) => binary,
-            Err(original) => {
-                let converted = semantics::lower(&source).map_err(|error| {
-                    anyhow::anyhow!("{}\n{error:#}", shader_error(original, &source))
-                })?;
-                compiler
-                    .compile_into_spirv(&converted, stage, "we.glsl", "main", Some(&options))
-                    .map_err(|error| shader_error(error, &converted))?
-            }
-        };
-    let mut compiler = Compiler::<Glsl>::new(Module::from_words(binary.as_binary()))?;
+    let preprocessed = compilation
+        .preprocess(&source)
+        .map_err(|error| shader_error(error, &source))?;
+    let source = hoist_uniforms(&preprocessed);
+    let binary = match compilation.compile(&source, stage) {
+        Ok(binary) => binary,
+        Err(original) => {
+            let converted = semantics::lower(&source).map_err(|error| {
+                anyhow::anyhow!("{}\n{error:#}", shader_error(original, &source))
+            })?;
+            compilation
+                .compile(&converted, stage)
+                .map_err(|error| shader_error(error, &converted))?
+        }
+    };
+    let mut compiler = Compiler::<Glsl>::new(Module::from_words(binary.as_binary()?))?;
     // WE includes declare inputs for several renderer variants. Their unused
     // locations must not exhaust GLES's attribute limit in the chosen variant.
     let active = compiler.active_interface_variables()?;
@@ -503,7 +498,7 @@ fn hoist_uniforms(source: &str) -> String {
     )
 }
 
-fn shader_error(error: shaderc::Error, source: &str) -> anyhow::Error {
+fn shader_error(error: anyhow::Error, source: &str) -> anyhow::Error {
     let lines = source.lines().collect::<Vec<_>>();
     let mut indices = std::collections::BTreeSet::new();
     for line in error.to_string().lines() {

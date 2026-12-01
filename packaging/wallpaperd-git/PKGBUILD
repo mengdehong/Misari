@@ -79,7 +79,7 @@ build() {
   export CFLAGS="${CFLAGS} -ffile-prefix-map=$srcdir=."
   export CXXFLAGS="${CXXFLAGS} -ffile-prefix-map=$srcdir=."
   cd "$srcdir/$_srcname/tools/wallpaperd" || return
-  CEF_PATH="$srcdir/$_cef_archive" SHADERC_LIB_DIR=/usr/lib \
+  CEF_PATH="$srcdir/$_cef_archive" \
     cargo build --frozen --release --features ui,web --bin wallpaperd \
       --target-dir "$srcdir/target-wallpaperd"
 }
@@ -115,6 +115,7 @@ for library, symbol in (
     ("libpulse-simple.so.0", "pa_simple_new"),
 ):
     getattr(ctypes.CDLL(library), symbol)
+getattr(ctypes.CDLL("libshaderc_shared.so.1"), "shaderc_compiler_initialize")
 
 env = os.environ.copy()
 env.pop("LD_LIBRARY_PATH", None)

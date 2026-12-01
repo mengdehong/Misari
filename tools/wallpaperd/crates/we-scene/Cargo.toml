@@ -24,7 +24,7 @@ oxc_ast_visit = "=0.152.0"
 oxc_parser = { version = "=0.152.0", default-features = false }
 oxc_span = "=0.152.0"
 texture2ddecoder = "0.1"
-shaderc = "0.10"
+libloading = "0.8"
 spirv-cross2 = { version = "0.7", default-features = false, features = ["glsl"] }
 
 wallpaper-media = { path = "../wallpaper-media" }
