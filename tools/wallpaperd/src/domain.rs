@@ -257,6 +257,7 @@ pub enum Backend {
     RustScene,
     Shader,
     Cef,
+    VaDmabuf,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -1,15 +1,15 @@
 //! Engines own content and playback; the worker owns presentation and transactions.
-use std::{fs::File, io::Read, os::unix::net::UnixStream, time::Duration};
+use std::{fs::File, io::Read, os::unix::net::UnixStream, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use glow::HasContext;
 #[cfg(test)]
 use std::time::Instant;
-use wallpaper_media::clock::PlaybackClock as Clock;
+use wallpaper_media::{clock::PlaybackClock as Clock, direct};
 
 use crate::{
     catalog::{self, Kind},
-    domain::{Playback, Selection},
+    domain::{Fit, Playback, Selection},
     graphics::{Gpu, Program, Target},
 };
 
@@ -17,6 +17,7 @@ enum Engine {
     Application(Box<crate::application::Application>),
     Image,
     Video(wallpaper_media::Player),
+    DmaVideo(Box<DmaVideo>),
     Web(Box<crate::web::Web>),
     RustScene {
         renderer: Box<we_scene::Renderer>,
@@ -28,6 +29,13 @@ enum Engine {
         clock: Clock,
         frame: i32,
     },
+}
+
+struct DmaVideo {
+    player: direct::Video,
+    next: Option<Arc<direct::Frame>>,
+    shown: Option<Arc<direct::Frame>>,
+    fit: Fit,
 }
 
 pub struct Content {
@@ -42,6 +50,92 @@ pub struct Content {
 }
 
 impl Content {
+    pub fn open_dmabuf(
+        selection: &Selection,
+        playback: Playback,
+        wake: &UnixStream,
+        render_node: &Path,
+        formats: &[(u32, u64)],
+        nv12_bt601: bool,
+    ) -> Result<Self> {
+        let source = catalog::source(selection).map_err(|e| anyhow::anyhow!(e.message))?;
+        let player = direct::Video::open(
+            &source,
+            render_node,
+            formats,
+            mpv_playback(playback),
+            wake,
+            nv12_bt601,
+            playback.fps,
+        )?;
+        Ok(Self {
+            engine: Engine::DmaVideo(Box::new(DmaVideo {
+                player,
+                next: None,
+                shown: None,
+                fit: selection.fit,
+            })),
+            target: None,
+            dirty: false,
+            paused: playback.paused,
+            ready: false,
+            failed: false,
+            mouse: Mouse::default(),
+        })
+    }
+
+    pub fn is_dmabuf(&self) -> bool {
+        matches!(self.engine, Engine::DmaVideo(_))
+    }
+
+    pub fn is_nv12(&self) -> bool {
+        matches!(&self.engine, Engine::DmaVideo(video) if video.player.is_nv12())
+    }
+
+    pub fn dma_frame(&self) -> Option<(&Arc<direct::Frame>, Fit)> {
+        let Engine::DmaVideo(video) = &self.engine else {
+            return None;
+        };
+        Some((video.next.as_ref().or(video.shown.as_ref())?, video.fit))
+    }
+
+    pub fn dma_position(&self) -> Option<u64> {
+        let Engine::DmaVideo(video) = &self.engine else {
+            return None;
+        };
+        video.player.position_ns()
+    }
+
+    pub fn paces_dmabuf(&self, fps: u32) -> bool {
+        let Engine::DmaVideo(video) = &self.engine else {
+            return false;
+        };
+        video.player.fps().is_some_and(|limit| limit <= fps)
+            || video
+                .player
+                .frame_period_ns()
+                .saturating_add(1)
+                .saturating_mul(u64::from(fps))
+                >= 1_000_000_000
+    }
+
+    pub fn submitted_dmabuf(&mut self, frame: Arc<direct::Frame>) {
+        let Engine::DmaVideo(video) = &mut self.engine else {
+            unreachable!();
+        };
+        if video
+            .next
+            .as_ref()
+            .is_some_and(|next| Arc::ptr_eq(next, &frame))
+        {
+            video.next = None;
+        }
+        video.shown = Some(frame);
+        self.target = None;
+        self.ready = true;
+        self.dirty = false;
+    }
+
     pub fn image(gpu: &Gpu, image: image::RgbaImage, selection: &Selection) -> Result<Self> {
         Ok(Self {
             target: Some(gpu.image(image, selection.fit)?),
@@ -277,6 +371,7 @@ impl Content {
             Engine::Image => Backend::Image,
             Engine::Application(_) => Backend::Application,
             Engine::Video(_) => Backend::Libmpv,
+            Engine::DmaVideo(_) => Backend::VaDmabuf,
             Engine::Web(_) => Backend::Cef,
             Engine::RustScene { .. } => Backend::RustScene,
             Engine::Shader { .. } => Backend::Shader,
@@ -292,6 +387,10 @@ impl Content {
             Engine::Application(app) => app.playback(playback)?,
             Engine::Web(web) => web.playback(playback)?,
             Engine::Video(video) => video.playback(mpv_playback(playback))?,
+            Engine::DmaVideo(video) => {
+                video.player.set_fps(playback.fps)?;
+                video.player.playback(mpv_playback(playback))?;
+            }
             Engine::Shader { clock, .. } => clock.pause(playback.paused),
             Engine::RustScene {
                 renderer, clock, ..
@@ -309,6 +408,7 @@ impl Content {
     pub fn synchronize(&mut self, timeline: wallpaper_media::clock::Timeline) -> Result<()> {
         match &mut self.engine {
             Engine::Video(video) => video.synchronize(timeline),
+            Engine::DmaVideo(video) => video.player.synchronize(timeline),
             Engine::RustScene {
                 renderer, clock, ..
             } => {
@@ -388,6 +488,11 @@ impl Content {
             Engine::Application(app) => app.poll()?,
             Engine::Web(web) => web.poll()?,
             Engine::Video(video) => video.poll()?,
+            Engine::DmaVideo(video) => {
+                if let Some(frame) = video.player.poll()? {
+                    video.next = Some(frame);
+                }
+            }
             Engine::RustScene { renderer, .. } => {
                 self.dirty |= !self.paused && renderer.poll_media()?;
             }
@@ -435,6 +540,9 @@ impl Content {
             Engine::Image => false,
             Engine::Application(app) => app.needs_render() || self.dirty,
             Engine::Video(video) => video.needs_render(self.dirty),
+            Engine::DmaVideo(video) => {
+                video.next.is_some() || (self.dirty && video.shown.is_some())
+            }
             Engine::Web(web) => self.dirty || web.needs_render(),
             Engine::Shader { .. } => self.dirty || self.animated(),
             Engine::RustScene { renderer, .. } => {
@@ -473,7 +581,7 @@ impl Content {
             !self.failed || self.target.is_some(),
             "failed engine has no owned snapshot"
         );
-        if self.dynamic() && self.target.is_none() {
+        if self.dynamic() && self.target.is_none() && !self.snapshot_dmabuf(gpu)? {
             self.render_to(gpu, false, true, None)?;
         }
         Ok(())
@@ -485,15 +593,29 @@ impl Content {
             "failed engine has no owned snapshot"
         );
         let transient = self.dynamic() && self.target.is_none();
-        if self.dynamic() {
-            self.poll()?;
-            self.render_to(gpu, false, true, None)?;
-        }
-        let image = gpu.read_image(self.target());
+        let image = (|| {
+            if self.dynamic() && !self.snapshot_dmabuf(gpu)? {
+                self.poll()?;
+                self.render_to(gpu, false, true, None)?;
+            }
+            gpu.read_image(self.target())
+        })();
         if transient {
             self.target = None;
         }
         image
+    }
+
+    fn snapshot_dmabuf(&mut self, gpu: &Gpu) -> Result<bool> {
+        if let Engine::DmaVideo(video) = &self.engine {
+            let frame = video.shown.as_ref().context("no displayed video frame")?;
+            if self.target.is_none() {
+                self.target = Some(Target::new(gpu.gl.clone(), gpu.size)?);
+            }
+            gpu.draw_video_dmabuf(frame, Some(self.target().fbo), video.fit)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn fail(&mut self, mut playback: Playback) {
@@ -553,6 +675,16 @@ impl Content {
                 [gpu.size.width, gpu.size.height],
                 self.dirty || force,
             )?,
+            Engine::DmaVideo(video) if self.dirty || force || video.next.is_some() => {
+                if let Some(frame) = video.next.take().or_else(|| video.shown.clone()) {
+                    gpu.draw_video_dmabuf(&frame, fbo, video.fit)?;
+                    video.shown = Some(frame);
+                    true
+                } else {
+                    false
+                }
+            }
+            Engine::DmaVideo(_) => false,
             Engine::RustScene {
                 renderer,
                 clock,

@@ -1,9 +1,10 @@
 //! Worker-owned EGL context and textures. All GL calls stay on the Wayland thread.
-use std::{ffi::c_void, rc::Rc};
+use std::{cell::RefCell, ffi::c_void, os::fd::RawFd, rc::Rc};
 
 use anyhow::{Context, Result, bail};
 use glow::HasContext;
 use khronos_egl as egl;
+use wallpaper_media::direct::NV12;
 use wayland_client::{Proxy, protocol::wl_surface::WlSurface};
 use wayland_egl::WlEglSurface;
 
@@ -87,6 +88,8 @@ void main() {
 "#;
 const COPY: &str = "#version 300 es\nprecision highp float;\nin vec2 uv;\nout vec4 color;\nuniform sampler2D source;\nvoid main() { color = vec4(texture(source, uv).rgb, 1.0); }";
 const IMAGE: &str = "#version 300 es\nprecision highp float;\nin vec2 uv;\nout vec4 color;\nuniform sampler2D source;\nuniform vec2 factor;\nuniform bool bgra;\nvoid main() { vec2 p = (uv - 0.5) * factor + 0.5; if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) color = vec4(0.0, 0.0, 0.0, 1.0); else { vec3 rgb = texture(source, vec2(p.x, 1.0-p.y)).rgb; color = vec4(bgra ? rgb.bgr : rgb, 1.0); } }";
+const TEXTURE_EXTERNAL_OES: u32 = 0x8d65;
+const YUV_BT601_LIMITED: [egl::Attrib; 4] = [0x327b, 0x327f, 0x327c, 0x3283];
 
 struct Window {
     surface: egl::Surface,
@@ -98,6 +101,7 @@ pub struct Gpu {
     compose: Program<6>,
     copy: Program<1>,
     image: Program<3>,
+    video_image: RefCell<Option<Program<3>>>,
     pub gl: Rc<glow::Context>,
     window: Option<Window>,
     pbuffer: Option<egl::Surface>,
@@ -259,6 +263,7 @@ impl Gpu {
                     compose,
                     copy,
                     image,
+                    video_image: RefCell::default(),
                     gl,
                     window,
                     pbuffer,
@@ -311,21 +316,177 @@ impl Gpu {
         fit: Fit,
         bgra: bool,
     ) {
+        self.draw_image(&self.image, glow::TEXTURE_2D, source, fbo, fit, bgra);
+    }
+
+    fn draw_image(
+        &self,
+        program: &Program<3>,
+        texture: u32,
+        source: &Target,
+        fbo: Option<glow::Framebuffer>,
+        fit: Fit,
+        bgra: bool,
+    ) {
         // SAFETY: both textures and the destination belong to this current GL context.
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
             self.gl
                 .viewport(0, 0, self.size.width as i32, self.size.height as i32);
-            self.image.bind();
+            program.bind();
             self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
+            self.gl.bind_texture(texture, Some(source.texture));
             let (x, y) = image_factor(source.size, self.size, fit);
-            self.gl.uniform_2_f32(self.image.uniform(1), x, y);
-            self.gl
-                .uniform_1_i32(self.image.uniform(2), i32::from(bgra));
+            self.gl.uniform_2_f32(program.uniform(1), x, y);
+            self.gl.uniform_1_i32(program.uniform(2), i32::from(bgra));
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            if texture == TEXTURE_EXTERNAL_OES {
+                self.gl.bind_texture(texture, None);
+            }
         }
         self.reset();
+    }
+
+    pub fn draw_video_dmabuf(
+        &self,
+        frame: &wallpaper_media::direct::Frame,
+        fbo: Option<glow::Framebuffer>,
+        fit: Fit,
+    ) -> Result<()> {
+        let mut video_image = self.video_image.borrow_mut();
+        let (program, texture) = if frame.fourcc == NV12 {
+            if video_image.is_none() {
+                let shader = IMAGE
+                    .replace(
+                        "#version 300 es",
+                        "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require",
+                    )
+                    .replace("sampler2D", "samplerExternalOES");
+                *video_image = Some(Program::new(
+                    self.gl.clone(),
+                    &shader,
+                    ["source", "factor", "bgra"],
+                )?);
+            }
+            (video_image.as_ref().unwrap(), TEXTURE_EXTERNAL_OES)
+        } else {
+            (&self.image, glow::TEXTURE_2D)
+        };
+        let size = Size::new(frame.size[0], frame.size[1])?;
+        let source = Target::objects(self.gl.clone(), size)?;
+        let image = self.create_dma_image(
+            size,
+            frame.fourcc,
+            frame.modifier,
+            frame.planes.iter().map(|p| (p.fd, p.offset, p.stride)),
+        )?;
+        let result = (|| {
+            let bind_image = self
+                .api
+                .get_proc_address("glEGLImageTargetTexture2DOES")
+                .context("missing GLES EGLImage import")?;
+            // SAFETY: EGL resolves the GLES extension with this signature.
+            let bind_image: unsafe extern "system" fn(u32, *mut c_void) =
+                unsafe { std::mem::transmute(bind_image) };
+            unsafe {
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(texture, Some(source.texture));
+                bind_image(texture, image.as_ptr());
+                for (name, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                ] {
+                    self.gl.tex_parameter_i32(texture, name, value as i32);
+                }
+            }
+            self.draw_image(program, texture, &source, fbo, fit, false);
+            // Finish sampling before the caller can release the Frame to the VA pool.
+            let error = unsafe {
+                self.gl.finish();
+                self.gl.get_error()
+            };
+            anyhow::ensure!(
+                error == glow::NO_ERROR,
+                "video DMA-BUF drawing failed: GL {error:#x}"
+            );
+            Ok(())
+        })();
+        let _ = self.api.destroy_image(self.display, image);
+        result
+    }
+
+    fn create_dma_image(
+        &self,
+        size: Size,
+        format: u32,
+        modifier: u64,
+        planes: impl IntoIterator<Item = (RawFd, u32, u32)>,
+    ) -> Result<egl::Image> {
+        let mut attributes = vec![
+            egl::WIDTH as egl::Attrib,
+            size.width as egl::Attrib,
+            egl::HEIGHT as egl::Attrib,
+            size.height as egl::Attrib,
+            0x3271,
+            format as egl::Attrib,
+        ];
+        if format == NV12 {
+            attributes.extend(YUV_BT601_LIMITED);
+        }
+        let explicit = modifier != 0x00ff_ffff_ffff_ffff;
+        if explicit {
+            anyhow::ensure!(
+                self.api
+                    .query_string(Some(self.display), egl::EXTENSIONS)?
+                    .to_bytes()
+                    .split(|byte| *byte == b' ')
+                    .any(|extension| extension == b"EGL_EXT_image_dma_buf_import_modifiers"),
+                "EGL does not support DMA-BUF modifiers"
+            );
+        }
+        for (index, (fd, offset, stride)) in planes.into_iter().enumerate() {
+            anyhow::ensure!(stride > 0, "empty DMA-BUF stride");
+            let offset =
+                i32::try_from(offset).context("DMA-BUF plane offset exceeds EGL limits")?;
+            let stride =
+                i32::try_from(stride).context("DMA-BUF plane stride exceeds EGL limits")?;
+            let base = if index == 3 {
+                0x3440
+            } else {
+                0x3272 + index as egl::Attrib * 3
+            };
+            attributes.extend([
+                base,
+                fd as egl::Attrib,
+                base + 1,
+                offset as egl::Attrib,
+                base + 2,
+                stride as egl::Attrib,
+            ]);
+            if explicit {
+                let base = 0x3443 + index as egl::Attrib * 2;
+                attributes.extend([
+                    base,
+                    modifier as u32 as i32 as egl::Attrib,
+                    base + 1,
+                    (modifier >> 32) as u32 as i32 as egl::Attrib,
+                ]);
+            }
+        }
+        attributes.push(egl::ATTRIB_NONE);
+        // SAFETY: EGL borrows the live FDs. DMA-BUF import requires EGL_NO_CONTEXT and a null client buffer.
+        unsafe {
+            self.api.create_image(
+                self.display,
+                egl::Context::from_ptr(std::ptr::null_mut()),
+                0x3270,
+                egl::ClientBuffer::from_ptr(std::ptr::null_mut()),
+                &attributes,
+            )
+        }
+        .context("importing DMA-BUF into EGL")
     }
 
     pub fn present(
@@ -467,6 +628,7 @@ impl Drop for Gpu {
         self.compose.delete();
         self.copy.delete();
         self.image.delete();
+        drop(self.video_image.get_mut().take());
         let _ = self.api.make_current(self.display, None, None, None);
         if let Some(window) = self.window.take() {
             let _ = self.api.destroy_surface(self.display, window.surface);
@@ -869,75 +1031,25 @@ mod dmabuf {
 
         fn import_dma_buf(&self, frame: &Frame, size: Size) -> Result<ImportedBuffer> {
             let info = &frame.info;
-            let mut attributes = vec![
-                egl::WIDTH as egl::Attrib,
-                size.width as egl::Attrib,
-                egl::HEIGHT as egl::Attrib,
-                size.height as egl::Attrib,
-                0x3271,
-                info.format as egl::Attrib,
-            ];
-            let modifiers = info.modifier != 0x00ff_ffff_ffff_ffff;
-            if modifiers {
-                anyhow::ensure!(
-                    self.api
-                        .query_string(Some(self.display), egl::EXTENSIONS)?
-                        .to_bytes()
-                        .split(|byte| *byte == b' ')
-                        .any(|extension| extension == b"EGL_EXT_image_dma_buf_import_modifiers"),
-                    "EGL does not support DMA-BUF modifiers"
-                );
-            }
-            for (index, (plane, fd)) in info.planes.iter().zip(&frame.fds).enumerate() {
-                anyhow::ensure!(plane.stride > 0, "empty DMA-BUF stride");
-                let offset = i32::try_from(plane.offset)
-                    .context("DMA-BUF plane offset exceeds EGL limits")?;
-                let stride = i32::try_from(plane.stride)
-                    .context("DMA-BUF plane stride exceeds EGL limits")?;
-                let base = if index == 3 {
-                    0x3440
-                } else {
-                    0x3272 + index as egl::Attrib * 3
-                };
-                attributes.extend([
-                    base,
-                    fd.as_raw_fd() as egl::Attrib,
-                    base + 1,
-                    offset as egl::Attrib,
-                    base + 2,
-                    stride as egl::Attrib,
-                ]);
-                if modifiers {
-                    let base = 0x3443 + index as egl::Attrib * 2;
-                    attributes.extend([
-                        base,
-                        info.modifier as u32 as i32 as egl::Attrib,
-                        base + 1,
-                        (info.modifier >> 32) as u32 as i32 as egl::Attrib,
-                    ]);
-                }
-            }
-            attributes.push(egl::ATTRIB_NONE);
             let target = Target::objects(self.gl.clone(), size)?;
             let fds = frame
                 .fds
                 .iter()
                 .map(|fd| fd.try_clone())
-                .collect::<std::io::Result<_>>()?;
-            // SAFETY: DMA-BUF import requires EGL_NO_CONTEXT and a null client buffer.
-            // The received descriptors remain owned until after the copy has completed.
+                .collect::<std::io::Result<Vec<_>>>()?;
             #[cfg(test)]
             self.dma_buf_imports.set(self.dma_buf_imports.get() + 1);
-            let image = unsafe {
-                self.api.create_image(
-                    self.display,
-                    egl::Context::from_ptr(std::ptr::null_mut()),
-                    0x3270,
-                    egl::ClientBuffer::from_ptr(std::ptr::null_mut()),
-                    &attributes,
-                )
-            }
-            .context("importing browser DMA-BUF")?;
+            let planes = info
+                .planes
+                .iter()
+                .zip(&fds)
+                .map(|(plane, fd)| {
+                    let offset = u32::try_from(plane.offset)
+                        .context("DMA-BUF plane offset exceeds EGL limits")?;
+                    Ok((fd.as_raw_fd(), offset, plane.stride))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let image = self.create_dma_image(size, info.format, info.modifier, planes)?;
             Ok(ImportedBuffer {
                 target,
                 image,

@@ -2,6 +2,7 @@
 mod api;
 mod capture;
 pub mod clock;
+pub mod direct;
 use anyhow::{Context, Result, bail};
 pub use api::capability;
 use api::*;

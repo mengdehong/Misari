@@ -11,6 +11,7 @@ use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat, delegate_shm,
+    dmabuf::DmabufState,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -52,13 +53,15 @@ use crate::{
     content::Content,
     decoder::{Decoder, Frame, ShmFrame},
     domain::{
-        Error, Playback, Selection, Transition, WorkerAction, WorkerCommand, WorkerReply,
+        Error, Fit, Playback, Selection, Transition, WorkerAction, WorkerCommand, WorkerReply,
         WorkerRuntime,
     },
     graphics::{Gpu, Target},
     ipc,
     pixels::Size,
 };
+
+mod dmabuf;
 
 struct State {
     registry: RegistryState,
@@ -67,6 +70,7 @@ struct State {
     pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     cursor_shapes: Option<WpCursorShapeManagerV1>,
     shm: Shm,
+    dmabuf: DmabufState,
     presenter: Option<Presenter>,
     layer: Option<LayerSurface>,
     fractional_scale: Option<WpFractionalScaleV1>,
@@ -119,6 +123,7 @@ pub fn run(output_name: &str) -> Result<()> {
         pointers: Vec::new(),
         cursor_shapes: globals.bind(&qh, 1..=1, ()).ok(),
         shm,
+        dmabuf: DmabufState::new(&globals, &qh),
         presenter: None,
         layer: None,
         fractional_scale: None,
@@ -152,6 +157,12 @@ pub fn run(output_name: &str) -> Result<()> {
     let viewport = viewporter
         .as_ref()
         .map(|manager| manager.get_viewport(layer.wl_surface(), &qh, ()));
+    let _video_feedback = viewport.as_ref().and_then(|_| {
+        state
+            .dmabuf
+            .get_surface_feedback(layer.wl_surface(), &qh)
+            .ok()
+    });
     if viewport.is_some() {
         state.fractional_scale = fractional_manager
             .as_ref()
@@ -179,7 +190,7 @@ pub fn run(output_name: &str) -> Result<()> {
         output_name,
     )?);
     state.layer = Some(layer);
-    conn.flush()?;
+    queue.roundtrip(&mut state)?;
 
     ipc::nonblocking(&io::stdin())?;
     let mut lines = ipc::Lines::default();
@@ -188,7 +199,7 @@ pub fn run(output_name: &str) -> Result<()> {
     let result = (|| -> Result<()> {
         while !state.closed {
             queue.dispatch_pending(&mut state)?;
-            state.presenter.as_mut().unwrap().tick(&qh)?;
+            state.presenter.as_mut().unwrap().tick(&qh, &state.dmabuf)?;
             let enabled = state.presenter.as_ref().unwrap().accepts_pointer();
             if enabled != input_enabled {
                 let surface = state.layer.as_ref().unwrap().wl_surface();
@@ -517,9 +528,19 @@ impl ProvidesRegistryState for State {
 
 const CALLBACK_STALL: Duration = Duration::from_millis(500);
 const ANIMATION_DURATION: Duration = Duration::from_secs(1);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+const DMA_BUF_LOAD_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy)]
+enum VideoPath {
+    Nv12,
+    Rgb,
+    Libmpv,
+}
 
 struct Pending {
     candidate: Option<Content>,
+    video_path: VideoPath,
     id: u64,
     selection: Selection,
     transition: Transition,
@@ -651,6 +672,7 @@ struct Presenter {
     connection: Connection,
     surface: WlSurface,
     viewport: Option<WpViewport>,
+    video_output: dmabuf::Output,
     buffer: Option<StaticBuffer>,
     shm: wl_shm::WlShm,
     pub decoder: Decoder,
@@ -695,6 +717,7 @@ impl Presenter {
             connection,
             surface,
             viewport,
+            video_output: dmabuf::Output::default(),
             buffer: None,
             shm,
             decoder: Decoder::new()?,
@@ -847,13 +870,20 @@ impl Presenter {
                 }
                 self.switch = Switch::Loading(Box::new(Pending {
                     candidate: None,
+                    video_path: if std::env::var_os("WALLPAPERD_VIDEO_NV12_BT601")
+                        .is_some_and(|value| value == "1")
+                    {
+                        VideoPath::Nv12
+                    } else {
+                        VideoPath::Rgb
+                    },
                     id: command.id,
                     selection,
                     transition,
                     playback,
                     properties,
                     clock: None,
-                    deadline: Instant::now() + Duration::from_secs(45),
+                    deadline: Instant::now() + LOAD_TIMEOUT,
                     next_frame: Instant::now(),
                 }));
                 self.load();
@@ -888,11 +918,20 @@ impl Presenter {
             selection_id == self.selection_id,
             "wallpaper instance changed"
         );
+        let temporary_gpu =
+            self.gpu.is_none() && self.current.as_ref().is_some_and(Content::is_dmabuf);
+        if temporary_gpu {
+            self.ensure_gpu()?;
+        }
         let selection = self.selection.as_ref().context("no wallpaper is playing")?;
         let image = if let Some(buffer) = &self.buffer {
             buffer.frame.image()?
         } else if let (Some(current), Some(gpu)) = (&mut self.current, &self.gpu) {
-            current.export_frame(gpu)?
+            let image = current.export_frame(gpu);
+            if temporary_gpu {
+                self.gpu = None;
+            }
+            image?
         } else {
             // EGL-free static wallpapers use the same fit as the SHM presenter.
             let size = self.geometry.context("output is not configured")?.pixels;
@@ -951,16 +990,34 @@ impl Presenter {
     }
 
     fn update_engines(&mut self) -> Result<()> {
-        let effective = self.effective_playback();
-        if let Some(current) = &mut self.current {
-            current.playback(effective)?;
-        }
+        self.update_current()?;
         if let Some(pending) = self.switch.pending_mut()
             && let Some(candidate) = &mut pending.candidate
+            && let Err(error) = candidate.playback(pending.playback.for_engine(
+                self.throttled,
+                false,
+                !candidate.is_dmabuf(),
+            ))
         {
-            candidate.playback(pending.playback.for_engine(self.throttled, false, true))?;
+            if !candidate.is_dmabuf() {
+                return Err(error);
+            }
+            self.candidate_failed(error);
         }
         self.send_pointer(None);
+        Ok(())
+    }
+
+    fn update_current(&mut self) -> Result<()> {
+        let effective = self.effective_playback();
+        if let Some(current) = &mut self.current
+            && let Err(error) = current.playback(effective)
+        {
+            if !current.is_dmabuf() {
+                return Err(error);
+            }
+            self.fallback_current(error)?;
+        }
         Ok(())
     }
 
@@ -1054,26 +1111,20 @@ impl Presenter {
                 true,
             );
         }
-        if self.gpu.is_none() {
-            match Gpu::wayland(
-                self.connection.backend().display_ptr().cast(),
-                &self.surface,
-                geometry.pixels,
-            ) {
-                Ok(gpu) => self.gpu = Some(gpu),
-                Err(error) => {
-                    self.fail(Error::new(
-                        "unsupported",
-                        format!("EGL/GLES 3 is required: {error:#}"),
-                    ));
-                    return;
-                }
-            }
+        let animate = pending.transition != Transition::Cut && self.selection.is_some();
+        let direct = self.open_dmabuf(pending, kind);
+        if !animate && let Some(content) = direct {
+            self.set_candidate(content);
+            return;
         }
-        if pending.transition != Transition::Cut
-            && self.selection.is_some()
-            && self.current.is_none()
-        {
+        if let Err(error) = self.ensure_gpu() {
+            self.fail(Error::new(
+                "unsupported",
+                format!("EGL/GLES 3 is required: {error:#}"),
+            ));
+            return;
+        }
+        if animate && self.current.is_none() {
             // Snapshot the immutable displayed pixels, even if the source file
             // has since changed or disappeared. No idle texture/cache is needed.
             let result = self
@@ -1102,6 +1153,11 @@ impl Presenter {
         if kind == Some(Kind::Image) {
             return;
         }
+        if let Some(content) = direct {
+            self.set_candidate(content);
+            return;
+        }
+        let pending = self.switch.pending().unwrap();
         let gpu = self.gpu.as_ref().unwrap();
         match Content::load_for_output(
             gpu,
@@ -1112,12 +1168,7 @@ impl Presenter {
             pending.clock,
             Some(&self.output_name),
         ) {
-            Ok(mut content) => {
-                content.set_media(&self.media);
-                content.set_audio(&self.audio);
-                self.switch.pending_mut().unwrap().candidate = Some(content);
-                self.send_pointer(None);
-            }
+            Ok(content) => self.set_candidate(content),
             Err(error) => self.fail(Error::new(
                 if (kind == Some(Kind::Video)
                     && wallpaper_media::capability()["available"] == false)
@@ -1139,6 +1190,107 @@ impl Presenter {
                 format!("{error:#}"),
             )),
         }
+    }
+
+    fn open_dmabuf(&self, pending: &Pending, kind: Option<Kind>) -> Option<Content> {
+        let support = self.video_output.support.as_ref()?;
+        if kind != Some(Kind::Video) || pending.selection.fit == Fit::Contain {
+            return None;
+        }
+        let open = |nv12| {
+            Content::open_dmabuf(
+                &pending.selection,
+                pending.playback.for_engine(self.throttled, false, false),
+                &self.wake_writer,
+                &support.render_node,
+                &support.formats,
+                nv12,
+            )
+        };
+        let mut content = match pending.video_path {
+            VideoPath::Nv12 => open(true).or_else(|_| open(false)),
+            VideoPath::Rgb => open(false),
+            VideoPath::Libmpv => return None,
+        }
+        .ok()?;
+        if let Some(clock) = pending.clock {
+            content.synchronize(clock).ok()?;
+        }
+        Some(content)
+    }
+
+    fn set_candidate(&mut self, mut content: Content) {
+        content.set_media(&self.media);
+        content.set_audio(&self.audio);
+        let pending = self.switch.pending_mut().unwrap();
+        if content.is_dmabuf() {
+            pending.deadline = Instant::now() + DMA_BUF_LOAD_TIMEOUT;
+            pending.video_path = if content.is_nv12() {
+                VideoPath::Nv12
+            } else {
+                VideoPath::Rgb
+            };
+        }
+        pending.candidate = Some(content);
+        self.send_pointer(None);
+    }
+
+    fn ensure_gpu(&mut self) -> Result<()> {
+        if self.gpu.is_none() {
+            self.gpu = Some(Gpu::wayland(
+                self.connection.backend().display_ptr().cast(),
+                &self.surface,
+                self.geometry.context("output is not configured")?.pixels,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn candidate_failed(&mut self, error: anyhow::Error) {
+        if let Some(pending) = self.switch.pending_mut()
+            && pending.candidate.as_ref().is_some_and(Content::is_dmabuf)
+        {
+            pending.video_path = match pending.video_path {
+                VideoPath::Nv12 => {
+                    eprintln!("wallpaperd worker: retrying VA DMA-BUF with RGB: {error:#}");
+                    VideoPath::Rgb
+                }
+                VideoPath::Rgb | VideoPath::Libmpv => {
+                    eprintln!("wallpaperd worker: switching from VA DMA-BUF to libmpv: {error:#}");
+                    VideoPath::Libmpv
+                }
+            };
+            pending.candidate = None;
+            pending.deadline = Instant::now() + LOAD_TIMEOUT;
+            pending.next_frame = Instant::now();
+            self.load();
+        } else {
+            self.fail(Error::new("load_failed", format!("{error:#}")));
+        }
+    }
+
+    fn fallback_current(&mut self, error: anyhow::Error) -> Result<()> {
+        let position = self.current.as_ref().and_then(Content::dma_position);
+        eprintln!("wallpaperd worker: switching from VA DMA-BUF to libmpv: {error:#}");
+        self.ensure_gpu()?;
+        let playback = self.effective_playback();
+        let timeline = position.map(|position_ns| wallpaper_media::clock::Timeline {
+            position_ns,
+            sampled_ns: wallpaper_media::clock::now(),
+            running: !playback.paused,
+        });
+        self.current = Some(Content::load_synchronized(
+            self.gpu.as_ref().unwrap(),
+            self.selection.as_ref().context("missing video selection")?,
+            playback,
+            &self.wake_writer,
+            &Default::default(),
+            timeline,
+        )?);
+        self.animation = None;
+        self.repaint = false;
+        self.runtime(Ok(()));
+        Ok(())
     }
 
     fn fail(&mut self, error: Error) {
@@ -1273,20 +1425,69 @@ impl Presenter {
         }
     }
 
-    pub fn tick(&mut self, qh: &QueueHandle<State>) -> Result<()> {
+    fn blends_candidate(&self) -> bool {
+        self.switch
+            .pending()
+            .is_some_and(|p| p.transition != Transition::Cut)
+            && self.current.is_some()
+            && !self.failed
+    }
+
+    fn dmabuf_candidate(&self) -> bool {
+        !self.blends_candidate() && self.switch.candidate().is_some_and(Content::is_dmabuf)
+    }
+
+    fn dmabuf_current(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_none_or(|animation| animation.progress() >= 1.0)
+            && self.current.as_ref().is_some_and(Content::is_dmabuf)
+    }
+
+    fn media_paced(&self) -> bool {
+        self.animation.is_none()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|content| content.paces_dmabuf(self.playback.fps))
+    }
+
+    fn compositor_wait(&self) -> Option<Instant> {
+        match self.frame_callback {
+            FrameCallback::Waiting(started) => Some(started),
+            FrameCallback::Ready
+                if !self.video_output.can_prepare()
+                    && (self.dmabuf_current() || self.dmabuf_candidate()) =>
+            {
+                Some(
+                    self.video_output
+                        .import_started()
+                        .unwrap_or(self.last_presented),
+                )
+            }
+            FrameCallback::Ready => None,
+        }
+    }
+
+    pub fn tick(&mut self, qh: &QueueHandle<State>, dmabuf: &DmabufState) -> Result<()> {
         if self
             .switch
             .pending()
             .is_some_and(|p| p.deadline <= Instant::now())
         {
-            self.fail(Error::new(
-                "load_failed",
-                format!(
-                    "content did not produce a first frame within 45 seconds: {}",
-                    self.switch
-                        .candidate()
-                        .map_or_else(String::new, Content::diagnostics)
-                ),
+            let pending = self.switch.pending().unwrap();
+            let wait = if pending.candidate.as_ref().is_some_and(Content::is_dmabuf) {
+                DMA_BUF_LOAD_TIMEOUT
+            } else {
+                LOAD_TIMEOUT
+            };
+            self.candidate_failed(anyhow::anyhow!(
+                "content did not produce a first frame within {} seconds: {}",
+                wait.as_secs(),
+                pending
+                    .candidate
+                    .as_ref()
+                    .map_or_else(String::new, Content::diagnostics)
             ));
         }
         if let Some(candidate) = self.switch.candidate_mut()
@@ -1294,46 +1495,61 @@ impl Presenter {
                 .poll()
                 .and_then(|()| candidate.prepare_frame(self.gpu.as_ref()))
         {
-            self.fail(Error::new("load_failed", error.to_string()));
+            self.candidate_failed(error);
         }
         if let Some(current) = &mut self.current
             && let Err(error) = current
                 .poll()
                 .and_then(|()| current.prepare_frame(self.gpu.as_ref()))
         {
-            self.playback_failed(error);
+            self.current_failed(error);
         }
+        let live = self
+            .current
+            .as_ref()
+            .filter(|content| !self.failed && content.is_dmabuf())
+            .map(|_| self.selection_id);
+        let pending = self
+            .switch
+            .pending()
+            .filter(|pending| pending.candidate.as_ref().is_some_and(Content::is_dmabuf))
+            .map(|pending| pending.id);
+        self.video_output
+            .discard_completed(|owner| Some(owner) == live || Some(owner) == pending);
         // A page can subscribe to audio without painting another frame.
         self.report_diagnostics();
-        if !self.throttled
-            && matches!(self.frame_callback, FrameCallback::Waiting(start) if start.elapsed() >= CALLBACK_STALL)
+        let waiting = self.compositor_wait();
+        if self.throttled && waiting.is_none() {
+            self.frame();
+        } else if !self.throttled
+            && waiting.is_some_and(|started| started.elapsed() >= CALLBACK_STALL)
         {
             self.throttled = true;
             self.update_engines()?;
             self.runtime(Ok(()));
         }
         let frame_ready = matches!(self.frame_callback, FrameCallback::Ready);
+        let dmabuf_candidate = self.dmabuf_candidate();
+        let candidate_frame_ready =
+            frame_ready && (!dmabuf_candidate || self.video_output.can_prepare());
         let rendering_started = Instant::now();
         let candidate_work = self
             .switch
             .pending()
-            .and_then(|p| p.frame_work(frame_ready, rendering_started))
+            .and_then(|p| p.frame_work(candidate_frame_ready, rendering_started))
             .filter(|(deadline, _)| *deadline <= rendering_started);
-        if candidate_work.is_none()
-            && (!frame_ready || self.last_presented.elapsed() < self.interval())
-        {
+        let frame_due = self.media_paced() || self.last_presented.elapsed() >= self.interval();
+        if candidate_work.is_none() && (!frame_ready || !frame_due) {
             return Ok(());
         }
-        let Some(gpu) = &self.gpu else {
+        if dmabuf_candidate && candidate_work.is_some() {
+            self.present_dmabuf(qh, dmabuf, true, rendering_started);
             return Ok(());
-        };
-        let animation = self
-            .switch
-            .pending()
-            .is_some_and(|p| p.transition != Transition::Cut)
-            && self.current.is_some()
-            && !self.failed;
-        if let Some((_, work)) = candidate_work {
+        }
+        let animation = self.blends_candidate();
+        if let Some((_, work)) = candidate_work
+            && let Some(gpu) = &self.gpu
+        {
             let pending = self.switch.pending_mut().unwrap();
             let candidate = pending.candidate.as_mut().unwrap();
             let result = match work {
@@ -1346,7 +1562,7 @@ impl Presenter {
                 CandidateFrame::Present => Ok(false),
             };
             if let Err(error) = result {
-                self.fail(Error::new("load_failed", error.to_string()));
+                self.candidate_failed(error);
                 return Ok(());
             }
         }
@@ -1354,13 +1570,22 @@ impl Presenter {
             return Ok(());
         }
         let switch = self.switch.candidate().is_some_and(Content::ready);
-        if !switch && self.last_presented.elapsed() < self.interval() {
+        if !switch && !frame_due {
             return Ok(());
         }
         let animation_finished = self
             .animation
             .as_ref()
             .is_some_and(|animation| animation.progress() >= 1.0);
+        if !switch && self.dmabuf_current() {
+            if self.repaint || animation_finished || self.current.as_ref().unwrap().needs_render() {
+                self.present_dmabuf(qh, dmabuf, false, rendering_started);
+            }
+            return Ok(());
+        }
+        let Some(gpu) = &self.gpu else {
+            return Ok(());
+        };
         let direct = !switch
             && (self.animation.is_none() || animation_finished)
             && self.current.as_ref().is_some_and(Content::dynamic);
@@ -1374,7 +1599,7 @@ impl Presenter {
                 if let Err(error) = current.snapshot(gpu) {
                     // Snapshot allocation is part of the candidate transaction.
                     // Keep the already submitted frame if it cannot be prepared.
-                    self.fail(Error::new("load_failed", format!("snapshot: {error:#}")));
+                    self.candidate_failed(error.context("snapshot"));
                     return Ok(());
                 }
                 Ok(false)
@@ -1391,7 +1616,7 @@ impl Presenter {
         let changed = match changed {
             Ok(changed) => changed,
             Err(error) => {
-                self.playback_failed(error);
+                self.current_failed(error);
                 return Ok(());
             }
         };
@@ -1435,39 +1660,14 @@ impl Presenter {
                 gpu.present(content.target(), previous, kind, progress)?;
             }
             content.report_swap();
-            self.confirm_first_commit(qh);
-            self.last_presented = if switch {
-                rendering_started
-            } else {
-                frame_anchor(self.last_presented, rendering_started, self.interval())
-            };
-            self.frame_callback = FrameCallback::Waiting(Instant::now());
-            self.repaint = false;
-            self.buffer = None;
-            if switch {
-                let previous = self.current.replace(self.switch.take_candidate().unwrap());
-                if animation && let Some(previous) = previous {
-                    self.animation = Some(Animation {
-                        previous: previous.into_snapshot(),
-                        start: rendering_started - Duration::from_secs_f32(progress),
-                        last_rendered: Instant::now(),
-                        kind,
-                    });
-                }
-                if let Some(pending) = self.switch.take_pending() {
-                    self.selection_id = pending.id;
-                    self.selection = Some(pending.selection);
-                    self.playback = pending.playback;
-                    self.switch = Switch::AwaitingFlush(pending.id);
-                }
-                self.failed = false;
-                let playback = self.effective_playback();
-                if let Err(error) = self.current.as_mut().unwrap().playback(playback) {
-                    self.playback_failed(error);
-                    return Ok(());
-                }
-                self.runtime(Ok(()));
-            } else if progress >= 1.0 {
+            self.frame_submitted(
+                qh,
+                rendering_started,
+                switch,
+                (switch && animation).then_some((kind, progress)),
+                submitted_active,
+            );
+            if !switch && progress >= 1.0 {
                 self.animation = None;
             }
             if self.animation.is_none()
@@ -1491,10 +1691,119 @@ impl Presenter {
                     Err(error) => eprintln!("wallpaperd worker: static readback: {error:#}"),
                 }
             }
-            self.report_progress(submitted_active, rendering_started);
         }
         self.report_diagnostics();
         Ok(())
+    }
+
+    fn present_dmabuf(
+        &mut self,
+        qh: &QueueHandle<State>,
+        dmabuf: &DmabufState,
+        switching: bool,
+        now: Instant,
+    ) {
+        let geometry = self.geometry.unwrap();
+        let viewport = self.viewport.as_ref().unwrap();
+        let (owner, content) = if switching {
+            let pending = self.switch.pending_mut().unwrap();
+            (pending.id, pending.candidate.as_mut().unwrap())
+        } else {
+            (self.selection_id, self.current.as_mut().unwrap())
+        };
+        let Some((frame, fit)) = content.dma_frame() else {
+            return;
+        };
+        let buffer = match self.video_output.prepare(dmabuf, qh, owner, frame) {
+            Ok(Some(buffer)) => buffer,
+            Ok(None) => return,
+            Err(error) => {
+                if switching {
+                    self.candidate_failed(error);
+                } else {
+                    self.current_failed(error);
+                }
+                return;
+            }
+        };
+        let [x, y, width, height] = dmabuf::source_rect(buffer.frame.size, geometry.logical, fit);
+        self.surface.set_buffer_scale(1);
+        viewport.set_source(x, y, width, height);
+        viewport.set_destination(geometry.logical.0 as i32, geometry.logical.1 as i32);
+        self.surface.frame(qh, self.surface.clone());
+        self.surface.attach(Some(&buffer.buffer), 0, 0);
+        self.surface.damage_buffer(
+            0,
+            0,
+            buffer.frame.size[0] as i32,
+            buffer.frame.size[1] as i32,
+        );
+        self.surface.commit();
+        content.submitted_dmabuf(buffer.frame.clone());
+        let active = content.animated();
+        self.video_output.submitted(buffer);
+        self.frame_submitted(qh, now, switching, None, active);
+        self.animation = None;
+        if self.switch.pending().is_none() && self.current.as_ref().is_some_and(Content::is_dmabuf)
+        {
+            self.gpu = None;
+        }
+    }
+
+    fn frame_submitted(
+        &mut self,
+        qh: &QueueHandle<State>,
+        now: Instant,
+        switching: bool,
+        blend: Option<(Transition, f32)>,
+        active: bool,
+    ) {
+        self.confirm_first_commit(qh);
+        self.last_presented = if switching {
+            now
+        } else {
+            frame_anchor(self.last_presented, now, self.interval())
+        };
+        self.frame_callback = FrameCallback::Waiting(Instant::now());
+        self.repaint = false;
+        self.buffer = None;
+        if switching {
+            let previous = self.current.replace(self.switch.take_candidate().unwrap());
+            if let Some((kind, progress)) = blend
+                && let Some(previous) = previous
+            {
+                self.animation = Some(Animation {
+                    previous: previous.into_snapshot(),
+                    start: now - Duration::from_secs_f32(progress),
+                    last_rendered: Instant::now(),
+                    kind,
+                });
+            }
+            if let Some(pending) = self.switch.take_pending() {
+                self.selection_id = pending.id;
+                self.selection = Some(pending.selection);
+                self.playback = pending.playback;
+                self.switch = Switch::AwaitingFlush(pending.id);
+            }
+            self.failed = false;
+            if let Err(error) = self.update_current() {
+                self.playback_failed(error);
+                return;
+            }
+            self.runtime(Ok(()));
+        }
+        self.report_progress(active, now);
+    }
+
+    fn current_failed(&mut self, error: anyhow::Error) {
+        let result = if self.current.as_ref().is_some_and(Content::is_dmabuf) {
+            self.fallback_current(error)
+        } else {
+            Err(error)
+        };
+        if let Err(error) = result {
+            self.playback_failed(error);
+        }
     }
 
     fn playback_failed(&mut self, error: anyhow::Error) {
@@ -1571,28 +1880,43 @@ impl Presenter {
             || self.animation.is_some()
             || self.current.as_ref().is_some_and(Content::needs_render);
         let frame_ready = matches!(self.frame_callback, FrameCallback::Ready);
-        let render = (work && frame_ready).then(|| self.last_presented + self.interval());
         let now = Instant::now();
+        let compiler = we_scene::maintain_shader_compiler(now);
+        let dma_wait = !self.video_output.can_prepare();
+        let candidate_dma = self.dmabuf_candidate();
+        let candidate_dma_wait = candidate_dma
+            && dma_wait
+            && self
+                .switch
+                .candidate()
+                .and_then(Content::dma_frame)
+                .is_some();
+        let current_dma_wait = dma_wait && self.dmabuf_current();
+        let render = (work && frame_ready && !candidate_dma_wait && !current_dma_wait).then(|| {
+            if self.media_paced() {
+                now
+            } else {
+                self.last_presented + self.interval()
+            }
+        });
+        let candidate_frame_ready = frame_ready && !(candidate_dma && dma_wait);
         let candidate = match self
             .switch
             .pending()
-            .and_then(|p| p.frame_work(frame_ready, now))
+            .and_then(|p| p.frame_work(candidate_frame_ready, now))
         {
             Some((_, CandidateFrame::RetryParticles(_))) => return 0,
             work => work.map(|(deadline, _)| deadline),
         };
-        let throttle = match self.frame_callback {
-            FrameCallback::Waiting(start) if !self.throttled && active => {
-                Some(start + CALLBACK_STALL)
-            }
-            _ => None,
-        };
+        let throttle = (!self.throttled && active)
+            .then(|| self.compositor_wait().map(|start| start + CALLBACK_STALL))
+            .flatten();
         render
             .into_iter()
             .chain(throttle)
             .chain(candidate)
             .chain(self.switch.pending().map(|p| p.deadline))
-            .chain(we_scene::maintain_shader_compiler(Instant::now()))
+            .chain(compiler)
             .min()
             .map_or(-1, |deadline| {
                 deadline
