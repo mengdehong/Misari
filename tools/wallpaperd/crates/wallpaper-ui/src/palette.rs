@@ -1,8 +1,6 @@
 //! Wallpaper-derived accent, using the same Celebi → Score → HCT pipeline as Matugen.
-use iced::{
-    Border, Color, Shadow, Theme, Vector,
-    widget::{container, image::Handle},
-};
+use crate::{Preview, engine};
+use gpui::{Background, Hsla, Rgba, linear_gradient, rgba};
 use material_colors::{
     color::Argb,
     hct::Hct,
@@ -12,101 +10,54 @@ use material_colors::{
 };
 
 const FALLBACK: Argb = Argb::new(255, 112, 132, 170);
-pub const BG: Color = Color::from_rgb8(12, 14, 19);
-pub const CANVAS: Color = Color::from_rgb8(19, 22, 29);
-pub const PANEL: Color = Color::from_rgb8(25, 28, 35);
-pub const CARD: Color = Color::from_rgb8(34, 38, 47);
-// Midtone overlays keep GPU linear blending and the software fallback close.
-pub const WASH: Color = Color::from_rgb8(113, 124, 146);
-pub const LINE: Color = Color::from_rgba(0.37, 0.41, 0.50, 0.18);
-pub const TEXT: Color = Color::from_rgb8(237, 240, 247);
-pub const MUTED: Color = Color::from_rgb8(157, 166, 184);
-pub const CONTROL_RADIUS: f32 = 11.0;
-pub const SURFACE_RADIUS: f32 = 20.0;
+pub const BG: u32 = 0x0c0e13;
+pub const CANVAS: u32 = 0x13161d;
+pub const PANEL: u32 = 0x191c23;
+pub const CARD: u32 = 0x22262f;
+pub const LINE: u32 = 0x5e69802e;
+pub const TEXT: u32 = 0xedf0f7;
+pub const MUTED: u32 = 0x9da6b8;
 
-pub fn canvas(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(CANVAS.into()),
-        border: Border {
-            color: WASH.scale_alpha(0.08),
-            width: 1.0,
-            radius: SURFACE_RADIUS.into(),
-        },
-        ..Default::default()
-    }
+pub fn mica() -> Background {
+    gradient(180.0, rgba(0x1f242ea3), rgba(0x11141ccc))
 }
 
-/// Mica lets the blurred wallpaper light through the navigation and inspector.
-pub fn mica(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(
-            iced::gradient::Linear::new(std::f32::consts::PI)
-                .add_stop(0.0, Color::from_rgba(0.12, 0.14, 0.18, 0.64))
-                .add_stop(1.0, Color::from_rgba(0.065, 0.08, 0.11, 0.80))
-                .into(),
-        ),
-        border: Border {
-            color: WASH.scale_alpha(0.08),
-            width: 1.0,
-            radius: SURFACE_RADIUS.into(),
-        },
-        ..Default::default()
-    }
+pub fn glass() -> Background {
+    gradient(180.0, rgba(0x4d576b5c), rgba(0x141a268a))
 }
 
-/// The floating layer sits over the same preblurred backdrop: no per-frame blur.
-pub fn glass(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(
-            iced::gradient::Linear::new(std::f32::consts::PI)
-                .add_stop(0.0, Color::from_rgba(0.30, 0.34, 0.42, 0.36))
-                .add_stop(0.16, Color::from_rgba(0.16, 0.19, 0.25, 0.30))
-                .add_stop(1.0, Color::from_rgba(0.08, 0.10, 0.15, 0.54))
-                .into(),
-        ),
-        border: Border {
-            color: WASH.scale_alpha(0.12),
-            width: 1.0,
-            radius: 24.0.into(),
+pub fn gradient(angle: f32, start: impl Into<Hsla>, end: impl Into<Hsla>) -> Background {
+    linear_gradient(
+        angle,
+        gpui::LinearColorStop {
+            color: start.into(),
+            percentage: 0.0,
         },
-        shadow: Shadow {
-            color: Color::BLACK.scale_alpha(0.28),
-            offset: Vector::new(0.0, 10.0),
-            blur_radius: 30.0,
+        gpui::LinearColorStop {
+            color: end.into(),
+            percentage: 1.0,
         },
-        ..Default::default()
-    }
+    )
 }
 
-/// Popovers need a denser tint to keep text readable over wallpaper thumbnails.
-pub fn popover(theme: &Theme) -> container::Style {
-    let mut style = glass(theme);
-    style.background = Some(
-        iced::gradient::Linear::new(std::f32::consts::PI)
-            .add_stop(0.0, Color::from_rgba(0.16, 0.19, 0.25, 0.96))
-            .add_stop(1.0, Color::from_rgba(0.075, 0.09, 0.12, 0.96))
-            .into(),
-    );
-    style.border.radius = 16.0.into();
-    style
+fn rgba_image(preview: &Preview) -> Option<image::RgbaImage> {
+    let size = preview.size(0);
+    let mut rgba = image::RgbaImage::from_raw(
+        size.width.into(),
+        size.height.into(),
+        preview.as_bytes(0)?.to_vec(),
+    )?;
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(rgba)
 }
 
 /// Generated on the existing wallpaper-theme worker, only when its preview changes.
 /// Blur a small image, then add fine grain after scaling to prevent colour banding.
-pub fn ambient(handle: &Handle) -> Option<Handle> {
-    let Handle::Rgba {
-        width,
-        height,
-        pixels,
-        ..
-    } = handle
-    else {
-        return None;
-    };
-    let source = image::RgbaImage::from_raw(*width, *height, pixels.to_vec())?;
-    let small = image::imageops::resize(&source, 96, 64, image::imageops::FilterType::Triangle);
+pub fn ambient(source: &image::RgbaImage) -> Preview {
+    let small = image::imageops::resize(source, 96, 64, image::imageops::FilterType::Triangle);
     let blurred = image::imageops::blur(&small, 12.0);
-    // Stay below Iced's 2 MiB synchronous upload limit so the first frame has its backdrop.
     let mut backdrop =
         image::imageops::resize(&blurred, 864, 576, image::imageops::FilterType::Triangle);
     for (x, y, pixel) in backdrop.enumerate_pixels_mut() {
@@ -121,51 +72,41 @@ pub fn ambient(handle: &Handle) -> Option<Handle> {
         }
         pixel[3] = 255;
     }
-    Some(Handle::from_rgba(864, 576, backdrop.into_raw()))
+    engine::render_image(backdrop)
 }
 
-pub fn default_theme() -> Theme {
+pub fn default_accent() -> Hsla {
     from_source(FALLBACK)
 }
 
-fn from_source(source: Argb) -> Theme {
+fn from_source(source: Argb) -> Hsla {
     let hct = Hct::new(source);
     let color = TonalPalette::of(hct.get_hue(), hct.get_chroma().clamp(24.0, 48.0)).tone(80);
-    let accent = Color::from_rgb8(color.red, color.green, color.blue);
-    Theme::custom(
-        "Misari",
-        iced::theme::Palette {
-            background: BG,
-            text: TEXT,
-            primary: accent,
-            success: accent,
-            warning: Color::from_rgb8(219, 188, 141),
-            danger: Color::from_rgb8(221, 153, 153),
-        },
-    )
+    Rgba {
+        r: f32::from(color.red) / 255.0,
+        g: f32::from(color.green) / 255.0,
+        b: f32::from(color.blue) / 255.0,
+        a: 1.0,
+    }
+    .into()
 }
 
-pub fn from_preview(handle: Handle) -> Theme {
-    let Handle::Rgba {
-        width,
-        height,
-        pixels,
-        ..
-    } = handle
-    else {
-        return default_theme();
+pub fn from_preview(preview: &Preview) -> (Hsla, Option<Preview>) {
+    let Some(image) = rgba_image(preview) else {
+        return (default_accent(), None);
     };
-    let Some(image) = image::RgbaImage::from_raw(width, height, pixels.to_vec()) else {
-        return default_theme();
-    };
-    let image = image::imageops::thumbnail(&image, 112, 112);
+    (accent(&image), Some(ambient(&image)))
+}
+
+fn accent(image: &image::RgbaImage) -> Hsla {
+    let image = image::imageops::thumbnail(image, 112, 112);
     let pixels: Vec<_> = image
         .pixels()
         .filter(|pixel| pixel[3] == 255)
         .map(|pixel| Argb::new(255, pixel[0], pixel[1], pixel[2]))
         .collect();
     if pixels.is_empty() {
-        return default_theme();
+        return default_accent();
     }
     let colors = QuantizerCelebi::quantize(&pixels, 128);
     let source = Score::score(&colors.color_to_count, Some(1), Some(FALLBACK), None)[0];
@@ -187,20 +128,7 @@ mod tests {
                 255,
             ])
         });
-        let Handle::Rgba {
-            width,
-            height,
-            pixels,
-            ..
-        } = ambient(&Handle::from_rgba(96, 64, source.into_raw())).unwrap()
-        else {
-            panic!("RGBA ambient image");
-        };
-        let image = image::RgbaImage::from_raw(width, height, pixels.to_vec()).unwrap();
-        assert!(
-            width * height * 4 < 2 * 1024 * 1024,
-            "the backdrop must upload on the first GPU frame"
-        );
+        let image = rgba_image(&ambient(&source)).unwrap();
         let left = image.get_pixel(240, 320);
         let right = image.get_pixel(720, 320);
         assert!(left[0] > left[2] + 20 && right[2] > right[0] + 20);
@@ -220,30 +148,23 @@ mod tests {
                 .any(|(x, y, p)| x > 0 && p[1] != image.get_pixel(x - 1, y)[1]),
             "grain must survive the blur"
         );
-        assert!(ambient(&Handle::from_bytes(vec![])).is_none());
     }
 
     #[test]
     fn wallpaper_hue_changes_without_sacrificing_button_contrast() {
-        let theme = |rgb: [u8; 4]| from_preview(Handle::from_rgba(8, 8, rgb.repeat(64)));
-        let warm = theme([220, 80, 35, 255]).palette().primary;
-        let cool = theme([35, 100, 220, 255]).palette().primary;
+        let color = |rgba: [u8; 4]| accent(&image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba)));
+        let warm: Rgba = color([220, 80, 35, 255]).into();
+        let cool: Rgba = color([35, 100, 220, 255]).into();
         assert!(warm.r > warm.b);
         assert!(cool.b > cool.r);
-        let luminance = |color: Color| {
-            let [r, g, b, _] = color.into_linear();
-            r * 0.2126 + g * 0.7152 + b * 0.0722
+        let luminance = |color: Rgba| {
+            let linear = crate::motion::to_linear;
+            linear(color.r) * 0.2126 + linear(color.g) * 0.7152 + linear(color.b) * 0.0722
         };
-        for accent in [warm, cool, default_theme().palette().primary] {
-            assert!((luminance(accent) + 0.05) / (luminance(BG) + 0.05) > 7.0);
+        for accent in [warm, cool, default_accent().into()] {
+            assert!((luminance(accent) + 0.05) / (luminance(gpui::rgb(BG)) + 0.05) > 7.0);
         }
-        assert_eq!(
-            theme([0, 0, 0, 0]).palette().primary,
-            default_theme().palette().primary
-        );
-        assert_eq!(
-            theme([128, 128, 128, 255]).palette().primary,
-            default_theme().palette().primary
-        );
+        assert_eq!(color([0, 0, 0, 0]), default_accent());
+        assert_eq!(color([128, 128, 128, 255]), default_accent());
     }
 }

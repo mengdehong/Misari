@@ -1,15 +1,15 @@
 //! Decode previews off the UI thread and retain a bounded cache of recent images.
-use crate::{Message, blocking, services};
-use iced::{
-    Task,
-    futures::{SinkExt, StreamExt},
-    widget::image,
-};
+use crate::{Effects, Message, blocking, services};
+use futures::{SinkExt, Stream, StreamExt, channel::mpsc, future, stream};
+use gpui::RenderImage;
 use serde_json::Value;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
 };
+
+pub type Preview = Arc<RenderImage>;
 
 // All generations share the network limit; cancelling a stream releases its requests.
 static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
@@ -17,12 +17,13 @@ static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 #[derive(Default)]
 pub struct Previews {
-    images: BTreeMap<String, Option<image::Handle>>,
+    images: BTreeMap<String, Option<Preview>>,
     sources: Vec<String>,
+    retired: Vec<Preview>,
     recent: VecDeque<String>,
     cached_bytes: usize,
     generation: u64,
-    task: Option<iced::task::Handle>,
+    task: Option<futures::future::AbortHandle>,
 }
 
 fn source(item: &Value) -> Option<Cow<'_, str>> {
@@ -37,7 +38,11 @@ fn source(item: &Value) -> Option<Cow<'_, str>> {
 }
 
 impl Previews {
-    pub fn get(&self, item: &Value) -> Option<&Option<image::Handle>> {
+    pub fn take_retired(&mut self) -> impl Iterator<Item = Preview> + '_ {
+        self.retired.drain(..)
+    }
+
+    pub fn get(&self, item: &Value) -> Option<&Option<Preview>> {
         self.images.get(source(item)?.as_ref())
     }
 
@@ -51,7 +56,8 @@ impl Previews {
 
     pub fn clear(&mut self) {
         self.cancel_pending();
-        self.images.clear();
+        self.retired
+            .extend(std::mem::take(&mut self.images).into_values().flatten());
         self.recent.clear();
         self.cached_bytes = 0;
     }
@@ -66,7 +72,7 @@ impl Previews {
         source(item).is_none() || self.get(item).is_some()
     }
 
-    pub fn load(&mut self, items: Vec<Value>) -> Task<Message> {
+    pub fn load(&mut self, items: Vec<Value>) -> Effects {
         let mut seen = BTreeSet::new();
         let mut work: Vec<_> = items
             .into_iter()
@@ -77,7 +83,7 @@ impl Previews {
             .collect();
         let sources: Vec<_> = work.iter().map(|(source, _)| source.clone()).collect();
         if self.sources == sources {
-            return Task::none();
+            return Effects::none();
         }
         if let Some(task) = self.task.take() {
             task.abort();
@@ -92,22 +98,23 @@ impl Previews {
         }
         work.retain(|(source, _)| !self.images.contains_key(source));
         let generation = self.generation;
-        let (task, handle) = Task::run(requests(work, generation), |message| message).abortable();
-        self.task = Some(handle.abort_on_drop());
-        task
+        let (jobs, abort) = stream::abortable(requests(work, generation));
+        self.task = Some(abort);
+        Effects::from_stream(jobs)
     }
 
-    pub fn accept(&mut self, generation: u64, source: String, handle: Option<image::Handle>) {
+    pub fn accept(&mut self, generation: u64, source: String, handle: Option<Preview>) {
         if generation == self.generation && self.sources.contains(&source) {
-            let size = |handle: &Option<image::Handle>| match handle {
-                Some(image::Handle::Rgba { width, height, .. }) => {
-                    *width as usize * *height as usize * 4
-                }
-                _ => 0,
+            let size = |handle: &Option<Preview>| {
+                handle
+                    .as_ref()
+                    .and_then(|image| image.as_bytes(0))
+                    .map_or(0, |bytes| bytes.len())
             };
             self.cached_bytes += size(&handle);
             if let Some(previous) = self.images.insert(source.clone(), handle) {
                 self.cached_bytes -= size(&previous);
+                self.retired.extend(previous);
             }
             self.recent.retain(|key| key != &source);
             self.recent.push_back(source);
@@ -118,16 +125,14 @@ impl Previews {
                 };
                 if let Some(removed) = self.images.remove(&oldest) {
                     self.cached_bytes -= size(&removed);
+                    self.retired.extend(removed);
                 }
             }
         }
     }
 }
 
-fn requests(
-    work: Vec<(String, Value)>,
-    generation: u64,
-) -> impl iced::futures::Stream<Item = Message> {
+fn requests(work: Vec<(String, Value)>, generation: u64) -> impl Stream<Item = Message> {
     requests_with(work, generation, services::download_thumbnail)
 }
 
@@ -135,13 +140,14 @@ fn requests_with<F, Fut>(
     work: Vec<(String, Value)>,
     generation: u64,
     download: F,
-) -> impl iced::futures::Stream<Item = Message>
+) -> impl Stream<Item = Message>
 where
     F: Fn(Value) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = Option<image::Handle>> + Send,
+    Fut: std::future::Future<Output = Option<Preview>> + Send,
 {
-    iced::stream::channel(8, async move |mut output| {
-        let cached = iced::futures::stream::iter(work.into_iter().enumerate())
+    let (mut output, input) = mpsc::channel(8);
+    let producer = async move {
+        let cached = stream::iter(work.into_iter().enumerate())
             .map(|(rank, (source, item))| async move {
                 let permit = DECODERS.acquire().await.expect("preview semaphore closed");
                 blocking(move || {
@@ -152,7 +158,7 @@ where
                 .await
             })
             .buffer_unordered(4);
-        iced::futures::pin_mut!(cached);
+        futures::pin_mut!(cached);
         let mut downloads = Vec::new();
         // Probe every cache entry before queuing network misses. Even eight slow
         // downloads must not prevent a later cached/local image from appearing.
@@ -172,7 +178,7 @@ where
             }
         }
         downloads.sort_by_key(|(rank, _, _)| *rank);
-        let downloads = iced::futures::stream::iter(downloads)
+        let downloads = stream::iter(downloads)
             .map(move |(_, source, item)| {
                 let download = download.clone();
                 async move {
@@ -182,13 +188,17 @@ where
                 }
             })
             .buffer_unordered(8);
-        iced::futures::pin_mut!(downloads);
+        futures::pin_mut!(downloads);
         while let Some(message) = downloads.next().await {
             if output.send(message).await.is_err() {
                 return;
             }
         }
-    })
+    };
+    stream::select(
+        input,
+        stream::once(producer).filter_map(|()| future::ready(None)),
+    )
 }
 
 #[cfg(test)]
@@ -216,9 +226,9 @@ mod tests {
                     json!({"id":id.to_string(), "preview_url":format!("https://example.invalid/old-{id}")}))).collect(), 1,
                     move |_| {
                         count.fetch_add(1, Ordering::SeqCst);
-                        std::future::pending::<Option<image::Handle>>()
+                        std::future::pending::<Option<Preview>>()
                     });
-                iced::futures::pin_mut!(jobs);
+                futures::pin_mut!(jobs);
                 jobs.next().await
             });
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -227,8 +237,8 @@ mod tests {
             old.abort();
             let _ = old.await;
             let current = requests_with(vec![("new".into(), json!({"id":"100","preview_url":"https://example.invalid/new"}))], 2,
-                |_| std::future::ready(Some(image::Handle::from_rgba(1, 1, vec![255;4]))));
-            iced::futures::pin_mut!(current);
+                |_| std::future::ready(Some(crate::engine::render_image(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]))))));
+            futures::pin_mut!(current);
             let result = tokio::time::timeout(std::time::Duration::from_millis(200), current.next())
                 .await.expect("cancelled requests still occupy all download slots");
             assert!(matches!(result, Some(Message::ThumbnailLoaded(2, _, Some(_)))));
@@ -242,21 +252,16 @@ mod tests {
         let _ = previews.load(vec![item.clone(), item.clone()]);
         assert_eq!(previews.sources, ["first.png"]);
         let generation = previews.generation;
-        let handle = image::Handle::from_rgba(1, 1, vec![255; 4]);
+        let handle =
+            crate::engine::render_image(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])));
         previews.accept(generation, "first.png".into(), Some(handle.clone()));
         let _ = previews.load(vec![item.clone()]);
-        assert_eq!(
-            previews.get(&item).unwrap().as_ref().unwrap().id(),
-            handle.id()
-        );
+        assert_eq!(previews.get(&item).unwrap().as_ref().unwrap().id, handle.id);
 
         let next = json!({"thumbnail":"next.png"});
         let _ = previews.load(vec![next.clone()]);
         previews.accept(generation, "first.png".into(), None);
-        assert_eq!(
-            previews.get(&item).unwrap().as_ref().unwrap().id(),
-            handle.id()
-        );
+        assert_eq!(previews.get(&item).unwrap().as_ref().unwrap().id, handle.id);
         previews.accept(previews.generation, "next.png".into(), None);
         assert!(matches!(previews.get(&next), Some(None)));
         previews.retry_failed();
@@ -274,7 +279,7 @@ mod tests {
         cover["cover_previews"] = json!([]);
         let _ = previews.load(vec![grid.clone(), cover.clone()]);
         assert_eq!(previews.sources.len(), 2);
-        let small = image::Handle::from_rgba(1, 1, vec![0; 4]);
+        let small = crate::engine::render_image(image::RgbaImage::new(1, 1));
         previews.accept(
             previews.generation,
             source(&grid).unwrap().into_owned(),
@@ -308,19 +313,17 @@ mod tests {
                 .collect::<Vec<_>>();
             work.push(("cached".into(), json!({"id":"local:test","thumbnail":path})));
             let jobs = requests(work, 1);
-            iced::futures::pin_mut!(jobs);
+            futures::pin_mut!(jobs);
             let first = tokio::time::timeout(std::time::Duration::from_secs(2), jobs.next())
                 .await
                 .expect("cached images queued behind network")
                 .unwrap();
             match first {
-                Message::ThumbnailLoaded(
-                    1,
-                    key,
-                    Some(image::Handle::Rgba { width, height, .. }),
-                ) => {
+                Message::ThumbnailLoaded(1, key, Some(image)) => {
                     assert_eq!(key, "cached");
-                    assert!(width > 0 && width <= 480 && height > 0 && height <= 320);
+                    let size = image.size(0);
+                    assert!((1u32..=480).contains(&size.width.into()));
+                    assert!((1u32..=320).contains(&size.height.into()));
                 }
                 other => {
                     panic!("expected a decoded cached image before the blocked download: {other:?}")

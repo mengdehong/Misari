@@ -1,5 +1,6 @@
 mod color_picker;
 mod controls;
+mod desktop;
 mod engine;
 mod filters;
 mod icons;
@@ -11,7 +12,12 @@ mod view;
 
 use engine::{DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE};
 use filters::{Filters, Group};
-use iced::{Element, Subscription, Task, Theme, keyboard, widget, window};
+use futures::{
+    Future, StreamExt,
+    stream::{self, BoxStream},
+};
+use gpui::Hsla;
+use previews::Preview;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -29,6 +35,19 @@ enum Page {
     Settings,
 }
 impl Page {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "library" => Some(Self::Library),
+            "discover" => Some(Self::Discover),
+            "workshop" => Some(Self::Workshop),
+            "downloads" => Some(Self::Downloads),
+            "playlists" => Some(Self::Playlists),
+            "displays" => Some(Self::Displays),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
     fn is_remote(self) -> bool {
         matches!(self, Self::Discover | Self::Workshop)
     }
@@ -71,7 +90,7 @@ enum Message {
     ClearFilters,
     Sort(String),
     Page(i32),
-    GridResized(iced::Size),
+    GridResized(gpui::Size<f32>),
     GridScrolled(f32),
     RetryMore,
     Loaded(Result<Value, String>),
@@ -102,9 +121,10 @@ enum Message {
     Property(String, Value),
     EditColor(String),
     ColorChanged([f32; 3]),
+    ColorHue(f32),
     SaveColor,
     CloseColor,
-    ThemeLoaded(u64, Theme, Option<widget::image::Handle>),
+    ThemeLoaded(u64, Hsla, Option<Preview>),
     ThemeFrame(Instant),
     PropertyText(String, String),
     CommitProperty(String),
@@ -119,7 +139,7 @@ enum Message {
     ServiceDone(String, u64, Result<Value, String>),
     ServicePoll(Result<Value, String>),
     ExploreLoaded(Result<Value, String>),
-    ThumbnailLoaded(u64, String, Option<widget::image::Handle>),
+    ThumbnailLoaded(u64, String, Option<Preview>),
     SizeLoaded(u64, String, Option<u64>),
     PlaylistSelect(String),
     PlaylistName(String),
@@ -148,7 +168,9 @@ enum Message {
     Dismiss,
     ExpireNotice(Instant),
     Zoom(Zoom),
-    Key(keyboard::Key, keyboard::Modifiers),
+    Escape,
+    Focus(String),
+    ScrollGrid(f32),
 }
 
 struct Notice {
@@ -182,8 +204,8 @@ enum RemoteLoad {
 }
 
 struct ThemeFade {
-    from: iced::Color,
-    target: Theme,
+    from: Hsla,
+    target: Hsla,
     started: Instant,
 }
 
@@ -199,11 +221,11 @@ struct App {
     properties: Value,
     drafts: BTreeMap<String, String>,
     color_editor: Option<color_picker::Editor>,
-    theme: Theme,
+    accent: Hsla,
     ui_scale: u16,
     theme_fade: Option<ThemeFade>,
-    theme_preview: Option<widget::image::Handle>,
-    ambient: Option<widget::image::Handle>,
+    theme_preview: Option<Preview>,
+    ambient: Option<Preview>,
     theme_epoch: u64,
     search: String,
     scope: String,
@@ -265,62 +287,50 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .await
         .expect("background task panicked")
 }
-fn load_task() -> Task<Message> {
-    Task::perform(blocking(engine::load), Message::Loaded)
+fn load_task() -> Effects {
+    Effects::perform(blocking(engine::load), Message::Loaded)
 }
 
-fn autostart_task() -> Task<Message> {
-    Task::perform(
+fn autostart_task() -> Effects {
+    Effects::perform(
         blocking(|| Ok(engine::autostart_enabled())),
         Message::AutostartDone,
     )
 }
 
-fn zoom_shortcut(event: &keyboard::Event) -> Option<Zoom> {
-    let keyboard::Event::KeyPressed {
-        modified_key,
-        modifiers,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    if !modifiers.control() || modifiers.alt() || modifiers.logo() {
-        return None;
-    }
-    match modified_key.as_ref() {
-        keyboard::Key::Character("+" | "=") => Some(Zoom::In),
-        keyboard::Key::Character("-") => Some(Zoom::Out),
-        keyboard::Key::Character("0") => Some(Zoom::Reset),
-        _ => None,
-    }
-}
+#[derive(Default)]
+struct Effects(Vec<BoxStream<'static, Message>>);
 
-fn keyboard_message(event: keyboard::Event, status: iced::event::Status) -> Option<Message> {
-    if let Some(zoom) = zoom_shortcut(&event) {
-        return Some(Message::Zoom(zoom));
+impl Effects {
+    fn none() -> Self {
+        Self::default()
     }
-    match event {
-        keyboard::Event::KeyPressed { key, modifiers, .. }
-            if status == iced::event::Status::Ignored =>
-        {
-            Some(Message::Key(key, modifiers))
-        }
-        _ => None,
+
+    fn perform<T: Send + 'static>(
+        work: impl Future<Output = T> + Send + 'static,
+        message: impl FnOnce(T) -> Message + Send + 'static,
+    ) -> Self {
+        Self(vec![
+            stream::once(async move { message(work.await) }).boxed(),
+        ])
+    }
+
+    fn from_stream(work: impl futures::Stream<Item = Message> + Send + 'static) -> Self {
+        Self(vec![work.boxed()])
+    }
+
+    fn batch(jobs: impl IntoIterator<Item = Self>) -> Self {
+        Self(jobs.into_iter().flat_map(|job| job.0).collect())
+    }
+
+    fn emit(message: Message) -> Self {
+        Self::from_stream(stream::iter([message]))
     }
 }
 
 impl App {
-    fn new(page: Option<&str>) -> (Self, Task<Message>) {
-        let page = match page {
-            Some("workshop") => Page::Workshop,
-            Some("discover") => Page::Discover,
-            Some("downloads") => Page::Downloads,
-            Some("playlists") => Page::Playlists,
-            Some("displays") => Page::Displays,
-            Some("settings") => Page::Settings,
-            _ => Page::Library,
-        };
+    fn new(page: Option<&str>) -> (Self, Effects) {
+        let page = page.and_then(Page::from_name).unwrap_or(Page::Library);
         let app = Self {
             page,
             catalog: vec![],
@@ -333,7 +343,7 @@ impl App {
             properties: Value::Null,
             drafts: BTreeMap::new(),
             color_editor: None,
-            theme: palette::default_theme(),
+            accent: palette::default_accent(),
             ui_scale: engine::load_ui_scale(),
             theme_fade: None,
             theme_preview: None,
@@ -368,7 +378,7 @@ impl App {
             remote: vec![],
             remote_load: RemoteLoad::Idle,
             remote_query: None,
-            grid: view::Grid::new(iced::Size::new(1080.0, 720.0)),
+            grid: view::Grid::new(gpui::Size::new(1080.0, 720.0)),
             grid_offset: 0.0,
             recommendations: vec![],
             previews: previews::Previews::default(),
@@ -395,14 +405,14 @@ impl App {
         };
         (
             app,
-            Task::batch([
+            Effects::batch([
                 load_task(),
                 if page == Page::Settings {
                     autostart_task()
                 } else {
-                    Task::none()
+                    Effects::none()
                 },
-                Task::perform(
+                Effects::perform(
                     blocking(|| services::execute(json!({"action":"status"}))),
                     Message::ServicePoll,
                 ),
@@ -435,23 +445,23 @@ impl App {
             engine::workshop_id(std::path::Path::new(strv(local, "path"))) == Some(strv(item, "id"))
         })
     }
-    fn size_task(&mut self) -> Task<Message> {
+    fn size_task(&mut self) -> Effects {
         if self.loading {
-            return Task::none();
+            return Effects::none();
         }
         let Some(path) = self
             .selected_local_asset()
             .map(|item| strv(item, "path").to_owned())
             .filter(|path| !path.is_empty())
         else {
-            return Task::none();
+            return Effects::none();
         };
         if self.asset_sizes.contains_key(&path) {
-            return Task::none();
+            return Effects::none();
         }
         self.asset_sizes.insert(path.clone(), AssetSize::Loading);
         let epoch = self.size_epoch;
-        Task::perform(
+        Effects::perform(
             blocking(move || {
                 let size = engine::asset_size(std::path::Path::new(&path));
                 (path, size)
@@ -532,7 +542,7 @@ impl App {
                 "fit":"cover","transition":if motion::reduced() {"cut"} else {"fade"},"schedule":[]})
         }
     }
-    fn change_playback_setting(&mut self, key: &str, value: Value) -> Task<Message> {
+    fn change_playback_setting(&mut self, key: &str, value: Value) -> Effects {
         let targets = self.playback_targets();
         let tasks = targets
             .into_iter()
@@ -555,9 +565,9 @@ impl App {
                 ))
             })
             .collect::<Vec<_>>();
-        Task::batch(tasks)
+        Effects::batch(tasks)
     }
-    fn apply_wallpaper(&mut self, id: String, source: Option<String>) -> Task<Message> {
+    fn apply_wallpaper(&mut self, id: String, source: Option<String>) -> Effects {
         let mut params = self.target(json!({"asset_id":id,"fit":match self.fit.as_str(){
             "适应"=>"contain","拉伸"=>"stretch",_=>"cover"
         },"transition":if motion::reduced() {"cut"} else {"fade"}}));
@@ -645,6 +655,12 @@ impl App {
         });
         indices.iter().map(|&index| &self.catalog[index]).collect()
     }
+    fn library_page(&self, count: usize) -> std::ops::Range<usize> {
+        let size = self.grid.page_size();
+        let page = self.page_index.min(count.div_ceil(size).saturating_sub(1));
+        page * size..((page + 1) * size).min(count)
+    }
+
     fn notify(&mut self, result: Result<Value, String>) -> bool {
         match result {
             Ok(value) => {
@@ -664,7 +680,7 @@ impl App {
             }
         }
     }
-    fn command(&mut self, method: &'static str, params: Value) -> Task<Message> {
+    fn command(&mut self, method: &'static str, params: Value) -> Effects {
         if self.busy {
             if matches!(method, "set_properties" | "set_playback")
                 && let Some((_, queued)) = self.commands.iter_mut().rev().find(|(m, p)| {
@@ -686,14 +702,14 @@ impl App {
                 {
                     to.extend(from.clone());
                 }
-                return Task::none();
+                return Effects::none();
             }
             self.commands.push_back((method, params));
-            return Task::none();
+            return Effects::none();
         }
         self.busy = true;
         self.active_command = Some((method, params.clone()));
-        Task::perform(
+        Effects::perform(
             blocking(move || {
                 if method == "trash_wallpaper" {
                     engine::trash_wallpaper(strv(&params, "asset_id"))
@@ -704,18 +720,18 @@ impl App {
             Message::CommandDone,
         )
     }
-    fn properties_task(&self) -> Task<Message> {
+    fn properties_task(&self) -> Effects {
         let Some(id) = self.selected.clone().filter(|v| v.starts_with("we:")) else {
-            return Task::none();
+            return Effects::none();
         };
         let params = self.target(json!({"asset_id":id}));
         let output = self.output.clone();
         let epoch = self.property_epoch;
-        Task::perform(blocking(move || engine::properties(params)), move |v| {
+        Effects::perform(blocking(move || engine::properties(params)), move |v| {
             Message::Properties(id.clone(), output.clone(), epoch, v)
         })
     }
-    fn service_task(&mut self, mut action: Value) -> Task<Message> {
+    fn service_task(&mut self, mut action: Value) -> Effects {
         if action.get("_revision").is_none() {
             action["_revision"] = json!(self.search_revision);
         }
@@ -725,16 +741,16 @@ impl App {
                     .retain(|v| v["action"] != action["action"]);
             }
             self.service_commands.push_back(action);
-            return Task::none();
+            return Effects::none();
         }
         self.service_busy = true;
         let kind = strv(&action, "action").to_owned();
         let revision = action["_revision"].as_u64().unwrap_or(0);
-        Task::perform(blocking(move || services::execute(action)), move |v| {
+        Effects::perform(blocking(move || services::execute(action)), move |v| {
             Message::ServiceDone(kind.clone(), revision, v)
         })
     }
-    fn search_task(&mut self) -> Task<Message> {
+    fn search_task(&mut self) -> Effects {
         self.search_revision += 1;
         self.remote_load = RemoteLoad::Searching;
         self.remote.clear();
@@ -768,9 +784,9 @@ impl App {
         )
     }
 
-    fn load_more(&mut self, retry: bool) -> Task<Message> {
+    fn load_more(&mut self, retry: bool) -> Effects {
         if !self.page.is_remote() || self.remote_page >= self.remote_pages {
-            return Task::none();
+            return Effects::none();
         }
         let needs_more = if retry {
             matches!(self.remote_load, RemoteLoad::AppendFailed)
@@ -783,10 +799,10 @@ impl App {
                     || (self.grid_offset > 0.0 && rows <= visible.end + 2))
         };
         if !needs_more {
-            return Task::none();
+            return Effects::none();
         }
         let Some(mut query) = self.remote_query.clone() else {
-            return Task::none();
+            return Effects::none();
         };
         query["page"] = json!(self.remote_page + 1);
         query["_append"] = json!(true);
@@ -810,15 +826,9 @@ impl App {
         let mut items: Vec<Value> = match self.page {
             Page::Library => {
                 let filtered = self.filtered();
-                let page_size = self.grid.page_size();
-                let page = self
-                    .page_index
-                    .min(filtered.len().div_ceil(page_size).saturating_sub(1));
-                filtered
-                    .into_iter()
-                    .skip(page * page_size)
-                    .take(page_size)
-                    .cloned()
+                filtered[self.library_page(filtered.len())]
+                    .iter()
+                    .map(|&item| item.clone())
                     .collect()
             }
             Page::Discover | Page::Workshop => {
@@ -866,7 +876,7 @@ impl App {
         priority.extend(items);
         priority
     }
-    fn theme_task(&mut self) -> Task<Message> {
+    fn theme_task(&mut self) -> Effects {
         let handle = self
             .catalog
             .iter()
@@ -874,26 +884,21 @@ impl App {
             .and_then(|item| self.previews.get(item))
             .and_then(Clone::clone);
         if self.theme_preview == handle {
-            return Task::none();
+            return Effects::none();
         }
         self.theme_preview = handle.clone();
         self.theme_epoch += 1;
         let epoch = self.theme_epoch;
         if let Some(handle) = handle {
-            Task::perform(
-                blocking(move || {
-                    (
-                        palette::from_preview(handle.clone()),
-                        palette::ambient(&handle),
-                    )
-                }),
+            Effects::perform(
+                blocking(move || palette::from_preview(&handle)),
                 move |(theme, ambient)| Message::ThemeLoaded(epoch, theme, ambient),
             )
         } else {
-            self.theme = palette::default_theme();
+            self.accent = palette::default_accent();
             self.theme_fade = None;
             self.ambient = None;
-            Task::none()
+            Effects::none()
         }
     }
     fn select_playlist(&mut self, id: String) {
@@ -921,7 +926,7 @@ impl App {
             self.schedule_end = strv(s, "end").into();
         }
     }
-    fn update(&mut self, message: Message) -> Task<Message> {
+    fn update(&mut self, message: Message) -> Effects {
         if matches!(
             &message,
             Message::Select(_)
@@ -983,13 +988,13 @@ impl App {
         let more = if check_more {
             self.load_more(false)
         } else {
-            Task::none()
+            Effects::none()
         };
         if self.color_editor.is_some() && !self.can_edit_properties() {
             self.color_editor = None;
         }
         if refresh_previews {
-            Task::batch([
+            Effects::batch([
                 task,
                 more,
                 self.previews.load(self.preview_items()),
@@ -997,10 +1002,10 @@ impl App {
                 self.theme_task(),
             ])
         } else {
-            Task::batch([task, more, self.theme_task()])
+            Effects::batch([task, more, self.theme_task()])
         }
     }
-    fn update_inner(&mut self, message: Message) -> Task<Message> {
+    fn update_inner(&mut self, message: Message) -> Effects {
         match message {
             Message::Navigate(page) => {
                 self.search_revision += 1;
@@ -1022,9 +1027,9 @@ impl App {
                     self.sort = "热门".into();
                     let search = self.search_task();
                     if page == Page::Discover && self.recommendations.is_empty() {
-                        return Task::batch([
+                        return Effects::batch([
                             search,
-                            Task::perform(
+                            Effects::perform(
                                 blocking(|| {
                                     services::execute(json!({
                                     "action":"explore"
@@ -1094,10 +1099,7 @@ impl App {
                 if self.page.is_remote() {
                     return self.search_task();
                 }
-                return widget::operation::scroll_to(
-                    "wallpaper-grid",
-                    widget::scrollable::AbsoluteOffset::<f32>::default(),
-                );
+                return Effects::emit(Message::ScrollGrid(0.0));
             }
 
             Message::Sort(v) => {
@@ -1125,10 +1127,7 @@ impl App {
                     let offset = offset.min(self.grid.max_offset(self.remote.len()));
                     if offset != self.grid_offset {
                         self.grid_offset = offset;
-                        return widget::operation::scroll_to(
-                            "wallpaper-grid",
-                            widget::scrollable::AbsoluteOffset { x: 0.0, y: offset },
-                        );
+                        return Effects::emit(Message::ScrollGrid(offset));
                     }
                 }
             }
@@ -1187,9 +1186,9 @@ impl App {
                         {
                             let search = self.search_task();
                             if self.page == Page::Discover && self.recommendations.is_empty() {
-                                return Task::batch([
+                                return Effects::batch([
                                     search,
-                                    Task::perform(
+                                    Effects::perform(
                                         blocking(|| services::execute(json!({"action":"explore"}))),
                                         Message::ExploreLoaded,
                                     ),
@@ -1211,31 +1210,16 @@ impl App {
             }
 
             Message::Tick => {
-                if let Some(page) = engine::activation()
-                    && let Some(page) = match page.as_str() {
-                        "library" => Some(Page::Library),
-                        "workshop" => Some(Page::Workshop),
-                        "discover" => Some(Page::Discover),
-                        "downloads" => Some(Page::Downloads),
-                        "playlists" => Some(Page::Playlists),
-                        "displays" => Some(Page::Displays),
-                        "settings" => Some(Page::Settings),
-                        _ => None,
-                    }
-                {
-                    return self.update(Message::Navigate(page));
-                }
-
                 let mut tasks = vec![];
 
                 if !self.polling && !self.loading {
                     self.polling = true;
-                    tasks.push(Task::perform(blocking(engine::status), Message::Polled));
+                    tasks.push(Effects::perform(blocking(engine::status), Message::Polled));
                 }
 
                 if !self.service_polling && !self.service_busy {
                     self.service_polling = true;
-                    tasks.push(Task::perform(
+                    tasks.push(Effects::perform(
                         blocking(|| {
                             services::execute(json!({
                             "action":"status"
@@ -1246,7 +1230,7 @@ impl App {
                     ));
                 }
 
-                return Task::batch(tasks);
+                return Effects::batch(tasks);
             }
 
             Message::Polled(result) => {
@@ -1377,7 +1361,7 @@ impl App {
             Message::CancelDeleteWallpaper => self.delete_confirmation = None,
             Message::ConfirmDeleteWallpaper => {
                 if self.busy {
-                    return Task::none();
+                    return Effects::none();
                 }
                 if let Some(id) = self.delete_confirmation.take()
                     && self.selected.as_deref() == Some(&id)
@@ -1389,13 +1373,13 @@ impl App {
             }
 
             Message::Open(path) => {
-                return Task::perform(
+                return Effects::perform(
                     async move { engine::open(&path).await.map(|_| json!({})) },
                     Message::Opened,
                 );
             }
             Message::Import(directory) => {
-                return Task::perform(engine::pick(directory), Message::Picked);
+                return Effects::perform(engine::pick(directory), Message::Picked);
             }
             Message::Picked(result) => match result {
                 Ok(Some(path)) => {
@@ -1413,7 +1397,7 @@ impl App {
             Message::Command(method, params) => return self.command(method, params),
             Message::Autostart(enabled) if !self.autostart_saving => {
                 self.autostart_saving = true;
-                return Task::perform(
+                return Effects::perform(
                     blocking(move || engine::set_autostart(enabled)),
                     Message::AutostartDone,
                 );
@@ -1504,7 +1488,7 @@ impl App {
                 }
 
                 if deleting.is_some() {
-                    return Task::batch([load_task(), self.properties_task()]);
+                    return Effects::batch([load_task(), self.properties_task()]);
                 }
                 if ok {
                     let refresh = if active.as_ref().is_some_and(|(method, params)| {
@@ -1512,9 +1496,9 @@ impl App {
                     }) {
                         load_task()
                     } else {
-                        Task::perform(blocking(engine::status), Message::Polled)
+                        Effects::perform(blocking(engine::status), Message::Polled)
                     };
-                    return Task::batch([refresh, self.properties_task()]);
+                    return Effects::batch([refresh, self.properties_task()]);
                 } else {
                     return self.properties_task();
                 }
@@ -1523,13 +1507,12 @@ impl App {
             Message::ThemeLoaded(epoch, theme, ambient) => {
                 if epoch == self.theme_epoch {
                     self.ambient = ambient;
-                    if motion::reduced() || self.theme.palette().primary == theme.palette().primary
-                    {
-                        self.theme = theme;
+                    if motion::reduced() || self.accent == theme {
+                        self.accent = theme;
                         self.theme_fade = None;
                     } else {
                         self.theme_fade = Some(ThemeFade {
-                            from: self.theme.palette().primary,
+                            from: self.accent,
                             target: theme,
                             started: Instant::now(),
                         });
@@ -1540,16 +1523,13 @@ impl App {
                 if let Some(fade) = &self.theme_fade {
                     let progress = now.saturating_duration_since(fade.started).as_secs_f32() / 0.24;
                     if progress >= 1.0 || motion::reduced() {
-                        self.theme = self.theme_fade.take().unwrap().target;
+                        self.accent = self.theme_fade.take().unwrap().target;
                     } else {
-                        let mut colors = fade.target.palette();
-                        colors.primary = motion::linear_color(
+                        self.accent = motion::linear_color(
                             fade.from,
-                            colors.primary,
+                            fade.target,
                             motion::smoothstep(progress),
                         );
-                        colors.success = colors.primary;
-                        self.theme = Theme::custom("Misari", colors);
                     }
                 }
             }
@@ -1563,7 +1543,7 @@ impl App {
                         key.clone(),
                         &self.property_value(&key),
                     ));
-                    return widget::operation::focus("color-field");
+                    return Effects::emit(Message::Focus("color-field".into()));
                 }
             }
             Message::ColorChanged(hsv) => {
@@ -1577,22 +1557,28 @@ impl App {
                     });
                 }
             }
+            Message::ColorHue(hue) => {
+                if let Some(editor) = &mut self.color_editor {
+                    editor.hsv[0] = hue.clamp(0.0, 1.0);
+                }
+            }
             Message::SaveColor => {
                 if let Some(editor) = self.color_editor.take()
                     && self.can_edit_properties()
                 {
                     let focus = format!("color-swatch-{}", editor.key);
-                    return self
-                        .update(Message::Property(
+                    return Effects::batch([
+                        self.update(Message::Property(
                             editor.key,
                             json!(color_picker::rgb(editor.hsv)),
-                        ))
-                        .chain(widget::operation::focus(focus));
+                        )),
+                        Effects::emit(Message::Focus(focus)),
+                    ]);
                 }
             }
             Message::CloseColor => {
                 if let Some(editor) = self.color_editor.take() {
-                    return widget::operation::focus(format!("color-swatch-{}", editor.key));
+                    return Effects::emit(Message::Focus(format!("color-swatch-{}", editor.key)));
                 }
             }
             Message::Property(key, value) => {
@@ -1641,7 +1627,7 @@ impl App {
                         Ok(v) => v,
                         Err(_) => {
                             self.notice = Some(Notice::new(true, "请输入有效数值。"));
-                            return Task::none();
+                            return Effects::none();
                         }
                     }
                 } else {
@@ -1653,13 +1639,13 @@ impl App {
             Message::PickProperty(key, directory) => {
                 let id = self.selected.clone().unwrap_or_default();
                 let output = self.output.clone();
-                return Task::perform(engine::pick(directory), move |v| {
+                return Effects::perform(engine::pick(directory), move |v| {
                     Message::PropertyPicked(key.clone(), id.clone(), output.clone(), v)
                 });
             }
             Message::PropertyPicked(key, id, output, result) => {
                 if self.selected.as_deref() != Some(&id) || self.output != output {
-                    return Task::none();
+                    return Effects::none();
                 }
                 match result {
                     Ok(Some(path)) => return self.update(Message::Property(key, json!(path))),
@@ -1750,10 +1736,7 @@ impl App {
                                 as usize;
                             self.remote_load = RemoteLoad::Idle;
                             if !appending {
-                                tasks.push(widget::operation::snap_to(
-                                    "wallpaper-grid",
-                                    widget::operation::RelativeOffset::START,
-                                ));
+                                tasks.push(Effects::emit(Message::ScrollGrid(0.0)));
                             }
                         } else if kind == "search" {
                         } else if kind == "detail" {
@@ -1798,7 +1781,7 @@ impl App {
                 if let Some(action) = self.service_commands.pop_front() {
                     tasks.push(self.service_task(action));
                 }
-                return Task::batch(tasks);
+                return Effects::batch(tasks);
             }
 
             Message::ExploreLoaded(result) => {
@@ -1862,7 +1845,7 @@ impl App {
             }
             Message::DeletePlaylist => {
                 if self.busy || self.playlist.is_empty() {
-                    return Task::none();
+                    return Effects::none();
                 }
                 let id = self.playlist.clone();
                 return self.command(
@@ -1956,7 +1939,7 @@ impl App {
                             ))
                         })
                         .collect::<Vec<_>>();
-                    return Task::batch(tasks);
+                    return Effects::batch(tasks);
                 }
                 let seconds = match self
                     .rotation_interval
@@ -1968,7 +1951,7 @@ impl App {
                     Some(v) => v,
                     None => {
                         self.notice = Some(Notice::new(true, "轮换周期需要是 1–1440 分钟。"));
-                        return Task::none();
+                        return Effects::none();
                     }
                 };
                 let schedule = if self.schedule_enabled {
@@ -2018,7 +2001,7 @@ else{
                         ))
                     })
                     .collect::<Vec<_>>();
-                return Task::batch(tasks);
+                return Effects::batch(tasks);
             }
             Message::PlayPlaylist(id) => {
                 let id = id.or_else(|| {
@@ -2066,9 +2049,10 @@ else{
                             .position(|id| id.as_str() == Some(&current))
                             .unwrap_or(0);
                         let navigate = self.update(Message::Navigate(Page::Playlists));
-                        return navigate
-                            .chain(widget::operation::focus(format!("playlist-item-{index}")))
-                            .chain(controls::scroll_to_focused());
+                        return Effects::batch([
+                            navigate,
+                            Effects::emit(Message::Focus(format!("playlist-item-{index}"))),
+                        ]);
                     }
                     let navigate = self.update(Message::Navigate(Page::Library));
                     if !current.is_empty() {
@@ -2078,7 +2062,7 @@ else{
                             .position(|item| strv(item, "id") == current)
                             .unwrap_or(0)
                             / self.grid.page_size();
-                        return Task::batch([navigate, self.update(Message::Select(current))]);
+                        return Effects::batch([navigate, self.update(Message::Select(current))]);
                     }
                     return navigate;
                 }
@@ -2123,187 +2107,31 @@ else{
                     }
                 }
             }
-            Message::Key(key, modifiers) => match key {
-                keyboard::Key::Named(keyboard::key::Named::Tab) => {
-                    return if modifiers.shift() {
-                        controls::focus_previous()
-                    } else {
-                        controls::focus_next()
-                    };
+            Message::Escape => {
+                if self.color_editor.is_some() {
+                    return self.update(Message::CloseColor);
                 }
-                keyboard::Key::Named(keyboard::key::Named::Escape) => {
-                    if self.color_editor.is_some() {
-                        return self.update(Message::CloseColor);
-                    }
-                    if self.queue_open {
-                        self.queue_open = false;
-                        return Task::none();
-                    }
-                    if self.filters_open {
-                        self.filters_open = false;
-                        return Task::none();
-                    }
-                    if self.delete_confirmation.take().is_none() {
-                        self.selected = None;
-                        self.notice = None;
-                    }
+                if self.queue_open {
+                    self.queue_open = false;
+                } else if self.filters_open {
+                    self.filters_open = false;
+                } else if self.delete_confirmation.take().is_none() {
+                    self.selected = None;
+                    self.notice = None;
                 }
-                keyboard::Key::Character(ref c)
-                    if modifiers.control()
-                        && matches!(c.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") =>
-                {
-                    let i = c.parse::<usize>().unwrap() - 1;
-                    return self.update(Message::Navigate(
-                        [
-                            Page::Library,
-                            Page::Discover,
-                            Page::Workshop,
-                            Page::Downloads,
-                            Page::Playlists,
-                            Page::Displays,
-                            Page::Settings,
-                        ][i],
-                    ));
-                }
-                keyboard::Key::Character(ref c) if modifiers.control() && c.as_str() == "i" => {
-                    return self.update(Message::Import(modifiers.shift()));
-                }
-                keyboard::Key::Character(ref c) if modifiers.control() && c.as_str() == "p" => {
-                    let paused = !self
-                        .playback_targets()
-                        .iter()
-                        .all(|name| self.state["outputs"][name]["paused"] == true);
-                    return self.update(Message::Playback(json!({
-                    "paused":paused
-                    }
-                    )));
-                }
-                keyboard::Key::Character(c) if modifiers.control() && c.as_str() == "f" => {
-                    return widget::operation::focus("search");
-                }
-                keyboard::Key::Character(c) if modifiers.control() && c.as_str() == "r" => {
-                    return self.update(Message::Refresh);
-                }
-                _ => {}
-            },
+            }
+            Message::Focus(_) | Message::ScrollGrid(_) => {}
         }
 
-        Task::none()
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
-            iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
-            if self.theme_fade.is_some() {
-                window::frames().map(Message::ThemeFrame)
-            } else {
-                Subscription::none()
-            },
-            if self.notice.is_some() {
-                iced::time::every(Duration::from_millis(250)).map(Message::ExpireNotice)
-            } else {
-                Subscription::none()
-            },
-            iced::event::listen_with(|event, status, _| match event {
-                iced::Event::Keyboard(event) => keyboard_message(event, status),
-                _ => None,
-            }),
-        ])
-    }
-    fn view(&self) -> Element<'_, Message> {
-        view::view(self)
+        Effects::none()
     }
 }
-pub fn run(page: Option<String>, diagnose: bool) -> iced::Result {
-    motion::set_reduced(engine::reduced_motion());
-    // SAFETY: initialization runs before Iced, Tokio or the Steam worker creates threads.
-    unsafe {
-        std::env::set_var("SteamAppId", "431960");
-        std::env::set_var("SteamGameId", "431960");
-    }
 
-    if diagnose {
-        let report = json!({
-            "engine": engine::diagnose(),
-            "steam": services::diagnose(),
-        });
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        return Ok(());
-    }
-    let _instance = match engine::single_instance(page.clone()) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            rfd::MessageDialog::new()
-                .set_title("无法打开 Misari 壁纸")
-                .set_description(error)
-                .set_level(rfd::MessageLevel::Error)
-                .show();
-            return Ok(());
-        }
-    };
-    let boot = move || App::new(page.as_deref());
-    iced::application(boot, App::update, App::view)
-        .title("Misari · 壁纸")
-        .theme(|app: &App| app.theme.clone())
-        .scale_factor(|app: &App| f32::from(app.ui_scale) / 100.0)
-        .default_font(iced::Font::with_name("Noto Sans CJK SC"))
-        .font(icons::FONT_BYTES)
-        .window(window::Settings {
-            size: iced::Size::new(1440.0, 960.0),
-            min_size: Some(iced::Size::new(1080.0, 720.0)),
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: "io.misari.wallpaper".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .subscription(App::subscription)
-        .run()
-}
+pub use desktop::run;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zoom_shortcuts_work_when_a_widget_has_captured_the_key() {
-        let pressed = |key: &str, modified: &str, modifiers| keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character(key.into()),
-            modified_key: keyboard::Key::Character(modified.into()),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Equal),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        };
-        let captured = iced::event::Status::Captured;
-        let ctrl = keyboard::Modifiers::CTRL;
-        assert!(matches!(
-            keyboard_message(
-                pressed("=", "+", ctrl | keyboard::Modifiers::SHIFT),
-                captured
-            ),
-            Some(Message::Zoom(Zoom::In))
-        ));
-        assert!(matches!(
-            keyboard_message(pressed("=", "=", ctrl), captured),
-            Some(Message::Zoom(Zoom::In))
-        ));
-        assert!(matches!(
-            keyboard_message(pressed("-", "-", ctrl), captured),
-            Some(Message::Zoom(Zoom::Out))
-        ));
-        assert!(matches!(
-            keyboard_message(pressed("0", "0", ctrl), captured),
-            Some(Message::Zoom(Zoom::Reset))
-        ));
-        assert!(keyboard_message(pressed("1", "1", ctrl), captured).is_none());
-        assert!(
-            keyboard_message(pressed("=", "=", ctrl | keyboard::Modifiers::ALT), captured)
-                .is_none()
-        );
-    }
 
     #[test]
     fn workshop_fills_a_large_viewport_from_the_submitted_query() {
@@ -2314,7 +2142,7 @@ mod tests {
         let _ = app.update(Message::SearchNow);
         let revision = app.search_revision;
         let _ = app.update(Message::Search("unsubmitted".into()));
-        let _ = app.update(Message::GridResized(iced::Size::new(3524.0, 1936.0)));
+        let _ = app.update(Message::GridResized(gpui::Size::new(3524.0, 1936.0)));
         let _ = app.update(Message::ServiceDone(
             "search".into(),
             revision - 1,
@@ -2374,7 +2202,7 @@ mod tests {
         app.loading = false;
         let _ = app.update(Message::Navigate(Page::Discover));
         let revision = app.search_revision;
-        let _ = app.update(Message::GridResized(iced::Size::new(1440.0, 800.0)));
+        let _ = app.update(Message::GridResized(gpui::Size::new(1440.0, 800.0)));
         let items = (1..=50)
             .map(|id| json!({"id":id.to_string()}))
             .collect::<Vec<_>>();
@@ -2392,7 +2220,7 @@ mod tests {
             revision,
             Err("offline".into()),
         ));
-        let _ = app.update(Message::GridResized(iced::Size::new(1810.0, 800.0)));
+        let _ = app.update(Message::GridResized(gpui::Size::new(1810.0, 800.0)));
         assert_eq!(app.grid.visible_rows(app.grid_offset).start, 4);
         assert_eq!(app.remote.len(), 50);
         assert!(!app.service_busy);

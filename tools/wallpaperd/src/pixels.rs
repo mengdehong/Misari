@@ -163,7 +163,7 @@ pub fn shrink_thumbnail(source: RgbaImage) -> Result<RgbaImage> {
 pub fn render(mut source: RgbaImage, size: Size, fit: Fit, bytes: &mut [u8]) -> Result<()> {
     anyhow::ensure!(source.width() > 0 && source.height() > 0, "empty image");
     // XRGB is a native-endian u32. Alpha was ignored by the original static backend.
-    for pixel in source.as_mut().as_chunks_mut::<4>().0 {
+    for pixel in source.as_chunks_mut::<4>().0 {
         let value = (u32::from(pixel[0]) << 16)
             | (u32::from(pixel[1]) << 8)
             | u32::from(pixel[2])

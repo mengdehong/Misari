@@ -719,8 +719,8 @@ pub fn thumbnail(path: &str) -> Option<PathBuf> {
     prepare_thumbnail(Path::new(path)).ok()
 }
 
-/// Iced can lay out decoded handles without opening or decoding files itself.
-pub fn thumbnail_handle(path: &Path, size: (u32, u32)) -> Option<iced::widget::image::Handle> {
+/// Decode before handing the thumbnail to the UI thread.
+pub fn thumbnail_handle(path: &Path, size: (u32, u32)) -> Option<crate::Preview> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -733,9 +733,15 @@ pub fn thumbnail_handle(path: &Path, size: (u32, u32)) -> Option<iced::widget::i
     Some(image_handle(reader.decode().ok()?))
 }
 
-pub(crate) fn image_handle(image: image::DynamicImage) -> iced::widget::image::Handle {
-    let image = image.into_rgba8();
-    iced::widget::image::Handle::from_rgba(image.width(), image.height(), image.into_raw())
+pub(crate) fn image_handle(image: image::DynamicImage) -> crate::Preview {
+    render_image(image.into_rgba8())
+}
+
+pub(crate) fn render_image(mut image: image::RgbaImage) -> crate::Preview {
+    for pixel in image.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image)]))
 }
 
 pub(crate) fn decode_preview(
@@ -778,7 +784,7 @@ fn prepare_thumbnail(path: &Path) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())?;
     let image = decode_preview(reader)?.thumbnail(480, 320);
     fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
-    // A unique temporary path prevents partially written images reaching Iced.
+    // Rename the temporary file only once the PNG is complete.
     let temporary = cache.join(format!(
         ".{}-{}-{:?}.png",
         hash.finish(),

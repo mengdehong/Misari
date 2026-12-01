@@ -1476,7 +1476,7 @@ fn cover_path(item: &Value) -> Option<PathBuf> {
 }
 
 /// Load disk caches before waiting for a network slot.
-pub fn cached_thumbnail(item: &Value) -> Option<iced::widget::image::Handle> {
+pub fn cached_thumbnail(item: &Value) -> Option<crate::Preview> {
     if item["cover_previews"].is_array() {
         return crate::engine::thumbnail_handle(&cover_path(item)?, COVER_SIZE);
     }
@@ -1588,7 +1588,7 @@ async fn preview_bytes(client: &reqwest::Client, url: &str, size: (u32, u32)) ->
     Some(bytes)
 }
 
-pub async fn download_thumbnail(item: Value) -> Option<iced::widget::image::Handle> {
+pub async fn download_thumbnail(item: Value) -> Option<crate::Preview> {
     if item["cover_previews"].is_array() {
         return download_cover(&item).await;
     }
@@ -1647,7 +1647,7 @@ async fn fetch_cover(url: &str) -> Option<image::DynamicImage> {
     .await
 }
 
-async fn download_cover(item: &Value) -> Option<iced::widget::image::Handle> {
+async fn download_cover(item: &Value) -> Option<crate::Preview> {
     let output = cover_path(item)?;
     let previews = crate::array(&item["cover_previews"]);
     let mut fallback = None;
@@ -1681,7 +1681,7 @@ async fn download_cover(item: &Value) -> Option<iced::widget::image::Handle> {
     .await
 }
 
-async fn cache_cover(output: PathBuf, image: image::DynamicImage) -> iced::widget::image::Handle {
+async fn cache_cover(output: PathBuf, image: image::DynamicImage) -> crate::Preview {
     crate::blocking(move || {
         let mut png = Cursor::new(Vec::new());
         if image.write_to(&mut png, image::ImageFormat::Png).is_ok() {

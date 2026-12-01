@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Use GPU rasterization for scrolling previews; tiny-skia remains a fallback.
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "image-without-codecs", "tokio", "advanced-shaping", "advanced"] }
+anyhow = "1"
+async-channel = "2"
+futures = "0.3"
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["wayland"] }
+gpui-component = "=0.12.0"
+gpui-kit-assets = "=0.12.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 material-colors = "0.4.2"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }

@@ -93,6 +93,7 @@ const HIDE_SEAT_FROM: &[&str] = &[
     // gpui keeps the seat whose capabilities arrive last, taking the user's keyboard, pointer and
     // input method away when the agent seat appears.
     "zed-editor",
+    "wallpaperd",
     // Input methods bind every seat. On the agent seat, they grab its keyboard as soon as an agent
     // app focuses a text field, swallowing agent keys and sending unhandled ones back through a
     // virtual keyboard that niri treats as the user's. The agent types without an input method
