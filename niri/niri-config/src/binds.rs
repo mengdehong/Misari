@@ -15,7 +15,7 @@ use smithay::input::keyboard::keysyms::KEY_NoSymbol;
 use smithay::input::keyboard::xkb::{keysym_from_name, KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS};
 use smithay::input::keyboard::Keysym;
 
-use crate::recent_windows::{MruDirection, MruFilter, MruScope};
+use crate::recent_windows::{MruArrow, MruDirection, MruFilter, MruScope};
 use crate::utils::{expect_only_children, MergeWith};
 use crate::window_filter::WindowFilter;
 
@@ -419,6 +419,8 @@ pub enum Action {
         scope: Option<MruScope>,
         filter: Option<MruFilter>,
     },
+    #[knuffel(skip)]
+    MruNavigate(MruArrow),
     #[knuffel(skip)]
     MruConfirm,
     #[knuffel(skip)]

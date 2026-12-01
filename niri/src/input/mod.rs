@@ -2595,6 +2595,10 @@ impl State {
                     }
                 }
             }
+            Action::MruNavigate(direction) => {
+                self.niri.window_mru_ui.navigate(direction);
+                self.niri.queue_redraw_mru_output();
+            }
             Action::MruCloseCurrentWindow => {
                 if self.niri.window_mru_ui.is_open() {
                     if let Some(id) = self.niri.window_mru_ui.current_window_id() {

@@ -59,7 +59,9 @@ pub use crate::layout::*;
 pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
-pub use crate::recent_windows::{MruDirection, MruFilter, MruPreviews, MruScope, RecentWindows};
+pub use crate::recent_windows::{
+    MruArrow, MruDirection, MruFilter, MruPreviews, MruScope, RecentWindows,
+};
 pub use crate::utils::FloatOrInt;
 use crate::utils::{expand_home_path, Flag, MergeWith as _};
 pub use crate::window_rule::{
@@ -971,6 +973,11 @@ mod tests {
                 recent-windows-close {
                     off
                 }
+
+                recent-windows-page {
+                    duration-ms 100
+                    curve "ease-out-quad"
+                }
             }
 
             gestures {
@@ -1760,6 +1767,19 @@ mod tests {
                             },
                         ),
                     },
+                ),
+                recent_windows_page: Some(
+                    RecentWindowsPageAnim(
+                        Animation {
+                            off: false,
+                            kind: Easing(
+                                EasingParams {
+                                    duration_ms: 100,
+                                    curve: EaseOutQuad,
+                                },
+                            ),
+                        },
+                    ),
                 ),
             },
             blur: Blur {

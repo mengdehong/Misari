@@ -1,14 +1,14 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::min;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::ensure;
 use niri_config::{
-    Action, Bind, Color, Config, CornerRadius, GradientInterpolation, Key, Modifiers, MruDirection,
-    MruFilter, MruScope, Trigger,
+    Action, Bind, Color, Config, CornerRadius, GradientInterpolation, Key, Modifiers, MruArrow,
+    MruDirection, MruFilter, MruScope, Trigger,
 };
 use pango::FontDescription;
 use pangocairo::cairo::{self, ImageSurface};
@@ -59,6 +59,9 @@ const TITLE_GAP: f64 = 14.;
 /// Gap between thumbnails.
 const GAP: f64 = 16.;
 
+/// Gap between rows and cards in the workspace layout.
+const WORKSPACE_GAP: f64 = 10.;
+
 /// How much of the next window will always peek from the side of the screen.
 const STRUT: f64 = 192.;
 
@@ -71,8 +74,16 @@ const PANEL_BORDER: i32 = 4;
 /// Backdrop color behind the previews.
 const BACKDROP_COLOR: Color32F = Color32F::new(0., 0., 0., 0.8);
 
+const CURRENT_WORKSPACE_COLOR: Color32F = Color32F::new(0.06, 0.064, 0.074, 0.12);
+
 /// Font used to render the window titles.
 const FONT: &str = "sans 14px";
+
+/// Space reserved for one line of text in the workspace layout.
+const TEXT_HEIGHT: f64 = 22.;
+
+/// Prefer paging over shrinking rows below this preview height.
+const ROW_MIN_PREVIEW_HEIGHT: f64 = 80.;
 
 /// Scopes in the order they are cycled through.
 ///
@@ -84,6 +95,9 @@ static SCOPE_CYCLE: [MruScope; 3] = [MruScope::All, MruScope::Workspace, MruScop
 pub struct WindowMru {
     /// Windows in MRU order.
     thumbnails: Vec<Thumbnail>,
+
+    /// Workspace and window order for the all-workspaces view.
+    workspace_rows: Vec<WorkspaceRow>,
 
     /// Id of the currently selected window.
     current_id: Option<MappedId>,
@@ -158,6 +172,9 @@ struct Inner {
     /// Time when the UI should appear.
     open_at: Duration,
 
+    /// Whether the switcher has been rendered at least once.
+    rendered: Cell<bool>,
+
     /// Output the UI was opened on.
     output: Output,
 
@@ -166,6 +183,8 @@ struct Inner {
 
     /// Backdrop buffers for each output.
     backdrop_buffers: RefCell<HashMap<Output, SolidColorBuffer>>,
+
+    current_workspace_background: RefCell<SolidColorBuffer>,
 
     /// Offscreen buffer for the closing fade animation on the main output.
     offscreen: OffscreenBuffer,
@@ -200,6 +219,35 @@ struct TitleTexture {
 struct ScopePanel {
     scale: f64,
     textures: Option<Option<[MruTexture; 3]>>,
+}
+
+#[derive(Debug)]
+struct WorkspaceRow {
+    label: String,
+    texture: RefCell<TitleTexture>,
+    windows: Vec<MappedId>,
+    on_current_workspace: bool,
+}
+
+struct WorkspaceLayout<'a> {
+    rows: Vec<WorkspaceRowGeometry<'a>>,
+    highlight_padding: f64,
+    rows_per_page: usize,
+    selected: Option<(usize, usize)>,
+}
+
+struct WorkspaceRowGeometry<'a> {
+    workspace: &'a WorkspaceRow,
+    label_pos: Point<f64, Logical>,
+    background: Rectangle<f64, Logical>,
+    cards: Vec<WorkspaceCard<'a>>,
+    visible_page: usize,
+}
+
+struct WorkspaceCard<'a> {
+    thumbnail: &'a Thumbnail,
+    geo: Rectangle<f64, Logical>,
+    page: usize,
 }
 
 #[derive(Debug)]
@@ -343,6 +391,7 @@ impl Thumbnail {
         mapped: &Mapped,
         preview_geo: Rectangle<f64, Logical>,
         scale: f64,
+        padding: f64,
         is_active: bool,
         bob_y: f64,
         push: &mut dyn FnMut(WindowMruUiRenderElement<R>),
@@ -350,7 +399,6 @@ impl Thumbnail {
         let _span = tracy_client::span!("Thumbnail::render");
 
         let round = move |logical: f64| round_logical_in_physical(scale, logical);
-        let padding = round(config.highlight.padding);
         let title_gap = round(TITLE_GAP);
 
         let s = Scale::from(scale);
@@ -575,6 +623,7 @@ impl WindowMru {
         let Some(output) = niri.layout.active_output() else {
             return Self {
                 thumbnails: Vec::new(),
+                workspace_rows: Vec::new(),
                 current_id: None,
                 scope: MruScope::All,
                 app_id_filter: None,
@@ -583,25 +632,56 @@ impl WindowMru {
 
         let config = niri.config.borrow().recent_windows.previews;
         let mut thumbnails = Vec::new();
+        let mut workspace_rows = Vec::new();
+        let multiple_outputs = niri.layout.monitors().count() > 1;
         for (mon, ws_idx, ws) in niri.layout.workspaces() {
             let mon = mon.expect("an active output exists so all workspaces have a monitor");
             let on_current_output = mon.output() == output;
             let on_current_workspace = on_current_output && mon.active_workspace_idx() == ws_idx;
 
+            let mut windows = Vec::new();
             for mapped in ws.windows() {
                 let mut thumbnail = Thumbnail::from_mapped(mapped, niri.clock.clone(), config);
                 thumbnail.on_current_output = on_current_output;
                 thumbnail.on_current_workspace = on_current_workspace;
+                windows.push(thumbnail.id);
                 thumbnails.push(thumbnail);
             }
+
+            if windows.is_empty() {
+                continue;
+            }
+
+            let output_name = mon.output().name();
+            let output_pos = niri
+                .global_space
+                .output_geometry(mon.output())
+                .map_or(Point::default(), |geo| geo.loc);
+            let mut label = ws
+                .name()
+                .cloned()
+                .unwrap_or_else(|| format!("Workspace {}", ws_idx + 1));
+            if multiple_outputs {
+                label = format!("{label} · {output_name}");
+            }
+            let order = (output_pos.y, output_pos.x, output_name, ws_idx);
+            let row = WorkspaceRow {
+                label,
+                texture: Default::default(),
+                windows,
+                on_current_workspace,
+            };
+            workspace_rows.push((order, row));
         }
 
         thumbnails
             .sort_by(|Thumbnail { timestamp: t1, .. }, Thumbnail { timestamp: t2, .. }| t2.cmp(t1));
+        workspace_rows.sort_by(|(a, _), (b, _)| a.cmp(b));
 
         let current_id = thumbnails.first().map(|t| t.id);
         Self {
             thumbnails,
+            workspace_rows: workspace_rows.into_iter().map(|(_, row)| row).collect(),
             current_id,
             scope: MruScope::All,
             app_id_filter: None,
@@ -939,14 +1019,18 @@ impl WindowMruUi {
             view_pos: ViewPos::Static(0.),
             freeze_view: false,
             open_at: clock.now_unadjusted() + open_delay,
+            rendered: Cell::new(false),
             clock,
             config: self.config.clone(),
             output,
             scope_panel: Default::default(),
             backdrop_buffers: Default::default(),
+            current_workspace_background: Default::default(),
             offscreen: OffscreenBuffer::default(),
         };
-        inner.view_pos = ViewPos::Static(inner.compute_view_pos());
+        if inner.wmru.scope != MruScope::All {
+            inner.view_pos = ViewPos::Static(inner.compute_view_pos());
+        }
 
         self.state = UiState::Open(inner);
     }
@@ -991,15 +1075,36 @@ impl WindowMruUi {
         let UiState::Open(inner) = &mut self.state else {
             return;
         };
-        inner.freeze_view = false;
-
         if let Some(filter) = filter {
             inner.set_filter(filter);
         }
 
-        match dir {
+        inner.select_from_keyboard(|inner| match dir {
             MruDirection::Forward => inner.wmru.forward(),
             MruDirection::Backward => inner.wmru.backward(),
+        });
+    }
+
+    pub fn navigate(&mut self, direction: MruArrow) {
+        let UiState::Open(inner) = &mut self.state else {
+            return;
+        };
+
+        if inner.wmru.scope == MruScope::All {
+            inner.select_from_keyboard(|inner| {
+                let id = inner
+                    .workspace_layout()
+                    .and_then(|layout| layout.adjacent(direction));
+                if let Some(id) = id {
+                    inner.wmru.set_current(id);
+                }
+            });
+        } else {
+            match direction {
+                MruArrow::Left => self.advance(MruDirection::Backward, None),
+                MruArrow::Right => self.advance(MruDirection::Forward, None),
+                MruArrow::Up | MruArrow::Down => (),
+            }
         }
     }
 
@@ -1048,16 +1153,14 @@ impl WindowMruUi {
         let UiState::Open(inner) = &mut self.state else {
             return;
         };
-        inner.freeze_view = false;
-        inner.wmru.first();
+        inner.select_from_keyboard(|inner| inner.wmru.first());
     }
 
     pub fn last(&mut self) {
         let UiState::Open(inner) = &mut self.state else {
             return;
         };
-        inner.freeze_view = false;
-        inner.wmru.last();
+        inner.select_from_keyboard(|inner| inner.wmru.last());
     }
 
     pub fn scope(&self) -> MruScope {
@@ -1207,6 +1310,8 @@ impl WindowMruUi {
     }
 
     pub fn opened_bindings(&mut self, mods: Modifiers) -> impl Iterator<Item = &Bind> + Clone {
+        let all_workspaces = self.scope() == MruScope::All;
+
         // Fill modifiers with the current mods.
         for bind in &mut self.preset_opened_binds {
             bind.key.modifiers = mods;
@@ -1217,6 +1322,13 @@ impl WindowMruUi {
 
         self.preset_opened_binds
             .iter()
+            .filter(move |bind| {
+                all_workspaces
+                    || !matches!(
+                        bind.action,
+                        Action::MruNavigate(MruArrow::Up | MruArrow::Down)
+                    )
+            })
             .chain(&self.dynamic_opened_binds)
     }
 
@@ -1258,6 +1370,47 @@ fn compute_view_offset(cur_x: f64, working_width: f64, new_col_x: f64, new_col_w
 }
 
 impl Inner {
+    fn select_from_keyboard(&mut self, select: impl FnOnce(&mut Self)) {
+        self.freeze_view = false;
+
+        let animation = {
+            let animations = &self.config.borrow().animations;
+            animations
+                .recent_windows_page
+                .filter(|anim| !anim.0.off && !animations.off && self.rendered.get())
+                .map(|anim| anim.0)
+        };
+        let before = animation
+            .and_then(|_| self.workspace_layout())
+            .map(|layout| {
+                layout
+                    .thumbnails()
+                    .map(|(thumb, _)| thumb.id)
+                    .collect::<HashSet<_>>()
+            });
+        let previous_id = self.wmru.current_id;
+        select(self);
+
+        let (Some(animation), Some(before)) = (animation, before) else {
+            return;
+        };
+        if previous_id == self.wmru.current_id {
+            return;
+        }
+
+        let Some(layout) = self.workspace_layout() else {
+            return;
+        };
+        let incoming: Vec<_> = layout
+            .thumbnails()
+            .filter_map(|(thumb, _)| (!before.contains(&thumb.id)).then_some(thumb.id))
+            .collect();
+        for id in incoming {
+            let idx = self.wmru.idx_of(id).unwrap();
+            self.wmru.thumbnails[idx].animate_open_with_config(animation);
+        }
+    }
+
     fn update_config(&mut self) {
         self.freeze_view = false;
 
@@ -1277,7 +1430,7 @@ impl Inner {
         self.view_pos.advance_animations();
         self.wmru.advance_animations();
 
-        if !self.freeze_view {
+        if self.wmru.scope != MruScope::All && !self.freeze_view {
             let new_view_pos = self.compute_view_pos();
             let delta = new_view_pos - self.view_pos.target();
             let pixel = 1. / self.output.current_scale().fractional_scale();
@@ -1343,7 +1496,11 @@ impl Inner {
 
         // If the updated window is to the left of the currently selected one, we need to offset
         // the view position to compensate for the change in size.
-        let left = self.wmru.thumbnail_left_of_current(id);
+        let left = if self.wmru.scope == MruScope::All {
+            None
+        } else {
+            self.wmru.thumbnail_left_of_current(id)
+        };
         let prev_size = left.map(|thumbnail| thumbnail.preview_size(output_size, scale));
 
         let Some(thumbnail) = self.wmru.thumbnails.iter_mut().find(|t| t.id == id) else {
@@ -1366,6 +1523,9 @@ impl Inner {
 
     fn remove_window(&mut self, id: MappedId) -> Option<Thumbnail> {
         let idx = self.wmru.idx_of(id)?;
+        if self.wmru.scope == MruScope::All {
+            return self.wmru.remove_by_idx(idx);
+        }
 
         let last_visible = self.wmru.thumbnails().next_back();
         let removing_last_visible = last_visible.is_some_and(|t| t.id == id);
@@ -1429,6 +1589,14 @@ impl Inner {
         old_scope: MruScope,
         old_filter: Option<Option<&str>>,
     ) {
+        let changed_view = (old_scope == MruScope::All) != (self.wmru.scope == MruScope::All);
+        if changed_view {
+            self.view_pos = ViewPos::Static(0.);
+            for thumbnail in &mut self.wmru.thumbnails {
+                thumbnail.move_animation = None;
+            }
+        }
+
         let Some(id) = self.wmru.current_id else {
             // If there's no current_id then the new filter caused all windows to disappear, so
             // there's nothing to animate.
@@ -1447,7 +1615,11 @@ impl Inner {
             }
         }
 
-        if was_empty {
+        if self.wmru.scope == MruScope::All {
+            return;
+        }
+
+        if was_empty || changed_view {
             self.view_pos = ViewPos::Static(self.compute_view_pos());
             return;
         }
@@ -1552,12 +1724,25 @@ impl Inner {
         })
     }
 
+    fn workspace_layout(&self) -> Option<WorkspaceLayout<'_>> {
+        (self.wmru.scope == MruScope::All).then(|| {
+            WorkspaceLayout::new(
+                &self.wmru,
+                output_size(&self.output),
+                self.output.current_scale().fractional_scale(),
+                self.config.borrow().recent_windows.highlight.padding,
+            )
+        })
+    }
+
     fn render<R: NiriRenderer>(
         &self,
         niri: &Niri,
         mut ctx: RenderCtx<R>,
         push: &mut dyn FnMut(WindowMruUiRenderElement<R>),
     ) {
+        self.rendered.set(true);
+
         let output_size = output_size(&self.output);
         let scale = self.output.current_scale().fractional_scale();
 
@@ -1587,8 +1772,55 @@ impl Inner {
         let bob_y = round_logical_in_physical(scale, bob_y);
 
         let config = self.config.borrow();
+        let workspace_layout = self.workspace_layout();
+        let mut current_background = None;
+        if let Some(layout) = &workspace_layout {
+            for row in layout.visible_rows() {
+                let mut background = row.background;
+                let texture = row.workspace.texture.borrow_mut().get(
+                    ctx.as_gles().renderer,
+                    &row.workspace.label,
+                    scale,
+                );
+                if let Some(texture) = texture {
+                    let mut size = texture.logical_size();
+                    size.w = size.w.min(output_size.w - row.label_pos.x - WORKSPACE_GAP);
+                    size.h = size.h.min(TEXT_HEIGHT);
+                    let inset = row.label_pos.x - background.loc.x;
+                    background.size.w = background.size.w.max(size.w + 2. * inset);
+                    let elem = TextureRenderElement::from_texture_buffer(
+                        texture,
+                        row.label_pos,
+                        1.,
+                        Some(Rectangle::from_size(size)),
+                        None,
+                        Kind::Unspecified,
+                    );
+                    push(WindowMruUiRenderElement::TextureElement(
+                        PrimaryGpuTextureRenderElement(elem),
+                    ));
+                }
+                if row.workspace.on_current_workspace {
+                    current_background = Some(background);
+                }
+            }
+        }
 
-        for (thumbnail, geo) in self.thumbnails_in_view_render() {
+        let padding = workspace_layout.as_ref().map_or_else(
+            || round_logical_in_physical(scale, config.recent_windows.highlight.padding),
+            |layout| layout.highlight_padding,
+        );
+        let thumbnails = workspace_layout
+            .iter()
+            .flat_map(WorkspaceLayout::thumbnails)
+            .chain(
+                workspace_layout
+                    .is_none()
+                    .then(|| self.thumbnails_in_view_render())
+                    .into_iter()
+                    .flatten(),
+            );
+        for (thumbnail, geo) in thumbnails {
             let id = thumbnail.id;
             let Some((_, mapped)) = niri.layout.windows().find(|(_, m)| m.id() == id) else {
                 error!("window in the MRU must be present in the layout");
@@ -1598,19 +1830,51 @@ impl Inner {
             let config = &config.recent_windows;
 
             let is_active = Some(id) == current_id;
-            thumbnail.render(ctx.r(), config, mapped, geo, scale, is_active, bob_y, push);
+            thumbnail.render(
+                ctx.r(),
+                config,
+                mapped,
+                geo,
+                scale,
+                padding,
+                is_active,
+                bob_y,
+                push,
+            );
+        }
+
+        if let Some(geo) = current_background {
+            let mut buffer = self.current_workspace_background.borrow_mut();
+            buffer.update(geo.size, CURRENT_WORKSPACE_COLOR);
+            let elem =
+                SolidColorRenderElement::from_buffer(&buffer, geo.loc, 1., Kind::Unspecified);
+            push(WindowMruUiRenderElement::SolidColor(elem));
         }
     }
 
     fn thumbnail_under(&self, pos: Point<f64, Logical>) -> Option<MappedId> {
         let scale = self.output.current_scale().fractional_scale();
         let round = move |logical: f64| round_logical_in_physical(scale, logical);
-        let padding = self.config.borrow().recent_windows.highlight.padding;
-        let padding = round(padding) + round(BORDER);
+        let workspace_layout = self.workspace_layout();
+        let padding = workspace_layout.as_ref().map_or_else(
+            || round(self.config.borrow().recent_windows.highlight.padding),
+            |layout| layout.highlight_padding,
+        );
+        let padding = padding + round(BORDER);
         let padding = Point::new(padding, padding);
         let title_gap = round(TITLE_GAP);
 
-        for (thumbnail, mut geo) in self.thumbnails_in_view_static() {
+        let thumbnails = workspace_layout
+            .iter()
+            .flat_map(WorkspaceLayout::thumbnails)
+            .chain(
+                workspace_layout
+                    .is_none()
+                    .then(|| self.thumbnails_in_view_static())
+                    .into_iter()
+                    .flatten(),
+            );
+        for (thumbnail, mut geo) in thumbnails {
             geo.loc -= padding;
             geo.size += padding.to_size().upscale(2.);
 
@@ -1630,6 +1894,178 @@ impl Inner {
         }
 
         None
+    }
+}
+
+impl<'a> WorkspaceLayout<'a> {
+    fn new(
+        wmru: &'a WindowMru,
+        output_size: Size<f64, Logical>,
+        scale: f64,
+        highlight_padding: f64,
+    ) -> Self {
+        let round = |logical| round_logical_in_physical(scale, logical);
+        let pixel = 1. / scale;
+        let gap = round(WORKSPACE_GAP);
+        let top = 4. * round(f64::from(PANEL_PADDING)) + round(TEXT_HEIGHT) + gap;
+        let width = output_size.w - 2. * gap;
+        let height = output_size.h - top - gap;
+        let label_height = round(TEXT_HEIGHT + WORKSPACE_GAP / 2.);
+        let title_height = round(TITLE_GAP) + round(TEXT_HEIGHT);
+        let border = round(BORDER);
+        let padding_limit =
+            ((height - label_height - title_height).min(width) / 4. - border).max(0.);
+        let highlight_padding = round(highlight_padding.min(padding_limit));
+        let outline = highlight_padding + border;
+        let row_overhead = label_height + title_height + 2. * outline;
+        let mut layout = Self {
+            rows: Vec::new(),
+            highlight_padding,
+            rows_per_page: 1,
+            selected: None,
+        };
+        if width < 2. * outline + pixel || height < row_overhead + pixel {
+            return layout;
+        }
+
+        let thumbnails: HashMap<_, _> = wmru.thumbnails().map(|t| (t.id, t)).collect();
+        let rows: Vec<_> = wmru
+            .workspace_rows
+            .iter()
+            .filter_map(|row| {
+                let windows: Vec<_> = row
+                    .windows
+                    .iter()
+                    .filter_map(|id| thumbnails.get(id))
+                    .map(|&thumb| (thumb, thumb.preview_size(output_size, scale)))
+                    .collect();
+                (!windows.is_empty()).then_some((row, windows))
+            })
+            .collect();
+        if rows.is_empty() {
+            return layout;
+        }
+
+        let natural_height = rows
+            .iter()
+            .flat_map(|(_, windows)| windows)
+            .map(|(_, size)| size.h)
+            .fold(pixel, f64::max);
+        let preferred_min_height = natural_height.min(ROW_MIN_PREVIEW_HEIGHT);
+        let rows_per_page = ((height + gap) / (row_overhead + preferred_min_height + gap)) as usize;
+        let rows_per_page = rows_per_page.clamp(1, rows.len());
+        layout.rows_per_page = rows_per_page;
+        let count = rows_per_page as f64;
+        let max_height = ((height + gap) / count - row_overhead - gap).min(natural_height);
+        let max_height = (max_height * scale).floor() / scale;
+        let max_width = width - 2. * outline;
+        let fit = |size: Size<f64, Logical>| {
+            let factor = (max_height / size.h).min(max_width / size.w).min(1.);
+            Size::new(
+                round(size.w * factor).max(pixel),
+                round(size.h * factor).max(pixel),
+            )
+        };
+
+        let widest_row = rows
+            .iter()
+            .map(|(_, windows)| {
+                windows
+                    .iter()
+                    .map(|(_, size)| fit(*size).w + 2. * outline + gap)
+                    .sum::<f64>()
+                    - gap
+            })
+            .fold(0., f64::max);
+        let row_width = widest_row.min(width);
+        let left = round((output_size.w - row_width) / 2.);
+        let right = output_size.w - gap;
+
+        let row_height = row_overhead + max_height;
+        let page_height = (row_height + gap) * count - gap;
+        let top = round(top + (height - page_height) / 2.);
+        let inset = round(WORKSPACE_GAP / 2.);
+        let background_size = Size::new(row_width + 2. * inset, row_height + 2. * inset);
+
+        for (idx, (workspace, windows)) in rows.into_iter().enumerate() {
+            let y = round(top + (idx % rows_per_page) as f64 * (row_height + gap));
+            let label_pos = Point::new(left, y);
+            let mut row = WorkspaceRowGeometry {
+                workspace,
+                label_pos,
+                background: Rectangle::new(label_pos - Point::new(inset, inset), background_size),
+                cards: Vec::new(),
+                visible_page: 0,
+            };
+
+            let mut x = left + outline;
+            let mut page = 0;
+            for (thumbnail, size) in windows {
+                let size = fit(size);
+                if round(x + size.w + outline) > round(right) && x > left + outline {
+                    page += 1;
+                    x = left + outline;
+                }
+
+                if Some(thumbnail.id) == wmru.current_id {
+                    layout.selected = Some((idx, row.cards.len()));
+                    row.visible_page = page;
+                }
+                let loc = Point::new(round(x), round(y + label_height + outline));
+                row.cards.push(WorkspaceCard {
+                    thumbnail,
+                    geo: Rectangle::new(loc, size),
+                    page,
+                });
+                x += size.w + 2. * outline + gap;
+            }
+
+            layout.rows.push(row);
+        }
+        layout
+    }
+
+    fn visible_rows(&self) -> impl Iterator<Item = &WorkspaceRowGeometry<'a>> {
+        let selected_row = self.selected.map_or(0, |(row, _)| row);
+        let page_start = selected_row / self.rows_per_page * self.rows_per_page;
+        self.rows.iter().skip(page_start).take(self.rows_per_page)
+    }
+
+    fn thumbnails(&self) -> impl Iterator<Item = (&'a Thumbnail, Rectangle<f64, Logical>)> + '_ {
+        self.visible_rows()
+            .flat_map(WorkspaceRowGeometry::visible_cards)
+            .map(|card| (card.thumbnail, card.geo))
+    }
+
+    fn adjacent(&self, direction: MruArrow) -> Option<MappedId> {
+        let (row_idx, card_idx) = self.selected?;
+        let row = &self.rows[row_idx];
+        let card = match direction {
+            MruArrow::Left => row.cards.get(card_idx.checked_sub(1)?),
+            MruArrow::Right => row.cards.get(card_idx + 1),
+            MruArrow::Up | MruArrow::Down => {
+                let next_idx = match direction {
+                    MruArrow::Up => row_idx.checked_sub(1)?,
+                    _ => row_idx + 1,
+                };
+                let center_x = |card: &WorkspaceCard<'_>| card.geo.loc.x + card.geo.size.w / 2.;
+                let center = center_x(&row.cards[card_idx]);
+                let distance = |card| (center_x(card) - center).abs();
+                self.rows
+                    .get(next_idx)?
+                    .visible_cards()
+                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            }
+        }?;
+        Some(card.thumbnail.id)
+    }
+}
+
+impl<'a> WorkspaceRowGeometry<'a> {
+    fn visible_cards(&self) -> impl Iterator<Item = &WorkspaceCard<'a>> {
+        self.cards
+            .iter()
+            .filter(|card| card.page == self.visible_page)
     }
 }
 
@@ -1857,22 +2293,14 @@ fn make_preset_opened_binds() -> Vec<Bind> {
     // they work even if these actions are absent from the normal binds.
     push(Keysym::Home, Action::MruFirst);
     push(Keysym::End, Action::MruLast);
-    push(
-        Keysym::Left,
-        Action::MruAdvance {
-            direction: MruDirection::Backward,
-            scope: None,
-            filter: None,
-        },
-    );
-    push(
-        Keysym::Right,
-        Action::MruAdvance {
-            direction: MruDirection::Forward,
-            scope: None,
-            filter: None,
-        },
-    );
+    for (key, direction) in [
+        (Keysym::Left, MruArrow::Left),
+        (Keysym::Right, MruArrow::Right),
+        (Keysym::Up, MruArrow::Up),
+        (Keysym::Down, MruArrow::Down),
+    ] {
+        push(key, Action::MruNavigate(direction));
+    }
 
     rv
 }

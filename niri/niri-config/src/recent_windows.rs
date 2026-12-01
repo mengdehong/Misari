@@ -167,6 +167,14 @@ pub enum MruDirection {
     Backward,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MruArrow {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(knuffel::DecodeScalar, Clone, Copy, Debug, Default, PartialEq)]
 pub enum MruScope {
     /// All windows.
