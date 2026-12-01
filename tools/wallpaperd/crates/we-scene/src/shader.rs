@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
 };
 
 /// Shader inputs are determined by the rendering path, never by injected JSON keys.
@@ -364,18 +364,62 @@ fn expand(
     Ok(expanded)
 }
 
+const SHADER_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const SHADER_CACHE_ENTRIES: usize = 128;
+
+struct LoweredShader {
+    stage: shaderc::ShaderKind,
+    source: Box<str>,
+    gles: Box<str>,
+}
+
+struct ShaderLowering {
+    compiler: Option<shaderc::Compiler>,
+    cache: VecDeque<LoweredShader>,
+    cache_bytes: usize,
+}
+
 thread_local! {
-    // Keep glslang's internal state alive across stages, material reloads and scene switches.
-    // Each rendering thread owns one compiler and releases it when the thread exits.
-    static SHADER_COMPILER: RefCell<Option<shaderc::Compiler>> = const { RefCell::new(None) };
+    static SHADER_LOWERING: RefCell<ShaderLowering> = const { RefCell::new(ShaderLowering {
+        compiler: None,
+        cache: VecDeque::new(),
+        cache_bytes: 0,
+    }) };
 }
 
 fn lower(source: &str, stage: shaderc::ShaderKind) -> Result<String> {
-    SHADER_COMPILER.with_borrow_mut(|compiler| {
-        if compiler.is_none() {
-            *compiler = Some(shaderc::Compiler::new()?);
+    SHADER_LOWERING.with_borrow_mut(|state| {
+        if let Some(index) = state
+            .cache
+            .iter()
+            .rposition(|shader| shader.stage == stage && shader.source.as_ref() == source)
+        {
+            let shader = state.cache.remove(index).unwrap();
+            let gles = shader.gles.to_string();
+            state.cache.push_back(shader);
+            return Ok(gles);
         }
-        lower_with_compiler(compiler.as_ref().unwrap(), source, stage)
+
+        if state.compiler.is_none() {
+            state.compiler = Some(shaderc::Compiler::new()?);
+        }
+        let gles = lower_with_compiler(state.compiler.as_ref().unwrap(), source, stage)?;
+        let bytes = source.len() + gles.len();
+        if bytes <= SHADER_CACHE_BYTES {
+            while state.cache.len() >= SHADER_CACHE_ENTRIES
+                || state.cache_bytes + bytes > SHADER_CACHE_BYTES
+            {
+                let evicted = state.cache.pop_front().unwrap();
+                state.cache_bytes -= evicted.source.len() + evicted.gles.len();
+            }
+            state.cache.push_back(LoweredShader {
+                stage,
+                source: source.into(),
+                gles: gles.as_str().into(),
+            });
+            state.cache_bytes += bytes;
+        }
+        Ok(gles)
     })
 }
 
@@ -1913,6 +1957,9 @@ mod tests {
             assert!(lower(vertex, shaderc::ShaderKind::Fragment).is_err());
             let compiled = lower(fragment, shaderc::ShaderKind::Fragment).unwrap();
             assert!(compiled.contains("color = vec4(1.0)"), "{compiled}");
+            let changed = fragment.replace("vec4(1)", "vec4(0)");
+            let changed = lower(&changed, shaderc::ShaderKind::Fragment).unwrap();
+            assert!(changed.contains("color = vec4(0.0)"), "{changed}");
             assert_eq!(
                 lower(vertex, shaderc::ShaderKind::Vertex).unwrap(),
                 expected
