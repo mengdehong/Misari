@@ -20,13 +20,15 @@
 - 运行 niri Wayland Session。
 - 播放视频/GIF 需要系统装有 `libmpv`（`libmpv.so.2`）。
 - 显卡驱动需支持 EGL / GLES 3（转场动画、shader、WE scene 都依赖它）。没有 EGL 时只能显示图片。
-- 从源码编译需要：Rust 1.96+、pkg-config、C/C++ 编译器，以及 Wayland、libpulse、shaderc 开发文件。
+- 从源码编译需要 Rust 1.96+、pkg-config、C/C++ 编译器以及 Wayland 和 libpulse 开发文件。Scene 渲染需要 shaderc 运行库。
 
 ### 2. 安装
 
 从 [GitHub Releases](https://github.com/mengdehong/Misari/releases) 下载 wallpaperd 的 Arch Linux 64 位安装包，其中包含壁纸管理器和网页壁纸运行库。安装后可从应用菜单打开 Misari Wallpapers。
 
-从源码安装 Misari 和 wallpaperd 的完整版本，在仓库根目录运行 `./install.sh`。默认安装 release 版本，需要 `strip` 或 `llvm-strip` 移除 `libcef.so` 的调试信息。只安装 wallpaperd 后台服务时，可以单独编译并安装：
+从源码安装 Misari 和 wallpaperd 的完整版本，在仓库根目录运行 `./install.sh`。在 Arch Linux 上，`./install.sh --install-deps` 会按打包清单补齐依赖及视频加速插件。默认安装 release 版本，需要 `strip` 或 `llvm-strip` 移除 `libcef.so` 的调试信息。
+
+只需要 wallpaperd 后台服务时，运行下面的命令。
 
 ```sh
 cd tools/wallpaperd

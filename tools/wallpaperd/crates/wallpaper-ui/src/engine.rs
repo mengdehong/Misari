@@ -11,7 +11,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::Mutex,
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -20,7 +20,6 @@ const REQUEST_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
 static START: Mutex<()> = Mutex::new(());
-static ACTIVATIONS: OnceLock<Mutex<mpsc::Receiver<String>>> = OnceLock::new();
 const ACTIVATION_LIMIT: usize = 128;
 
 pub const DEFAULT_UI_SCALE: u16 = 100;
@@ -50,7 +49,10 @@ fn read_activation(reader: impl Read) -> Result<String, String> {
 
 /// Hold the returned file until process exit. Only its exclusive owner may
 /// replace a stale activation socket or run a GUI download queue worker.
-pub fn single_instance(page: Option<String>) -> Result<Option<fs::File>, String> {
+pub fn single_instance(
+    page: Option<String>,
+    activate: impl Fn(&str) -> bool + Send + 'static,
+) -> Result<Option<fs::File>, String> {
     let page = activation_name(page)?;
     let directory = socket_path()
         .parent()
@@ -78,10 +80,6 @@ pub fn single_instance(page: Option<String>) -> Result<Option<fs::File>, String>
                 .map_err(|error| format!("无法创建应用连接：{error}"))?;
             fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
-            let (tx, rx) = mpsc::sync_channel(32);
-            ACTIVATIONS
-                .set(Mutex::new(rx))
-                .map_err(|_| "应用已在此进程初始化")?;
             thread::spawn(move || {
                 for mut stream in listener.incoming().flatten() {
                     if stream
@@ -97,7 +95,7 @@ pub fn single_instance(page: Option<String>) -> Result<Option<fs::File>, String>
                         continue;
                     }
                     if let Ok(page) = read_activation(&stream)
-                        && tx.try_send(page).is_ok()
+                        && activate(&page)
                     {
                         let _ = stream.write_all(b"ok\n");
                     }
@@ -146,10 +144,6 @@ pub fn single_instance(page: Option<String>) -> Result<Option<fs::File>, String>
         }
         Err(fs::TryLockError::Error(error)) => Err(format!("无法锁定应用运行状态：{error}")),
     }
-}
-
-pub fn activation() -> Option<String> {
-    ACTIVATIONS.get()?.lock().ok()?.try_recv().ok()
 }
 
 fn focus_window() {

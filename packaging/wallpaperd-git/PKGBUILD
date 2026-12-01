@@ -24,7 +24,6 @@ depends=(
 optdepends=(
   'gst-plugin-va: VA-API DMA-BUF video playback'
   'gst-plugins-good: MP4 demuxing for VA-API video playback'
-  'gst-plugins-bad: H.264 parsing for VA-API video playback'
 )
 provides=("wallpaperd=${pkgver%%.r*}")
 if [[ $pkgname != wallpaperd ]]; then

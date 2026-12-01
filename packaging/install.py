@@ -1,5 +1,6 @@
 """Build and install Misari for the current user, without restarting the desktop."""
 import argparse
+import ctypes
 import json
 import os
 import shlex
@@ -22,11 +23,19 @@ def target_directory(manifest):
 
 
 def steam_library(target, profile):
-    # Prefer the library copied by this build. The registry fallback follows
-    # Cargo.lock's exact package version and never assumes a registry hash.
-    direct = target / profile / "libsteam_api.so"
+    output = target / profile
+    direct = output / "libsteam_api.so"
     if direct.is_file():
         return direct
+    built = [
+        library
+        for pattern in ("steamworks-sys-*/out/libsteam_api.so", "steamworks-sys/*/out/libsteam_api.so")
+        for library in (output / "build").glob(pattern)
+        if library.is_file()
+    ]
+    if len(built) == 1:
+        return built[0]
+
     import tomllib
     lock = tomllib.loads(MANIFEST.with_name("Cargo.lock").read_text())
     version = next(p["version"] for p in lock["package"] if p["name"] == "steamworks-sys")
@@ -37,6 +46,50 @@ def steam_library(target, profile):
     if not candidates:
         raise RuntimeError("找不到此构建使用的 Steam SDK 运行库，请先构建启用 ui 的 wallpaperd。")
     return candidates[0]
+
+
+def install_dependencies(profile, skip_build, dry_run):
+    if not shutil.which("pacman") or not shutil.which("makepkg"):
+        raise RuntimeError("--install-deps 需要 Arch Linux 的 pacman 和 makepkg。")
+    requirements = {"base-devel"} if not skip_build else set()
+    if skip_build and profile == "release" and not (shutil.which("strip") or shutil.which("llvm-strip")):
+        requirements.add("binutils")
+    arch_suffix = f"_{os.uname().machine}"
+    for recipe in ("misari-git", "wallpaperd-git"):
+        fields = {"depends"}
+        if not skip_build:
+            fields.add("makedepends")
+        if recipe == "wallpaperd-git":
+            fields.add("optdepends")
+        info = subprocess.check_output(
+            ["makepkg", "--printsrcinfo"], cwd=ROOT / "packaging" / recipe, text=True,
+        )
+        for line in info.splitlines():
+            field, _, requirement = line.strip().partition(" = ")
+            if field.removesuffix(arch_suffix) in fields:
+                requirements.add(requirement.partition(": ")[0])
+
+    checked = subprocess.run(
+        ["pacman", "-T", "--", *sorted(requirements)], stdout=subprocess.PIPE, text=True,
+    )
+    if checked.returncode not in (0, 127):
+        checked.check_returncode()
+    missing = checked.stdout.splitlines()
+    if missing:
+        command = ["sudo", "pacman", "-S", "--needed", "--asdeps", "--", *missing]
+        print(shlex.join(command), flush=True)
+        if not dry_run:
+            subprocess.run(command, check=True)
+
+
+def check_shaderc():
+    for name in ("libshaderc_shared.so.1", "libshaderc_shared.so", "libshaderc.so.1", "libshaderc.so"):
+        try:
+            getattr(ctypes.CDLL(name), "shaderc_compiler_initialize")
+        except (OSError, AttributeError):
+            continue
+        return
+    raise RuntimeError("Scene 渲染需要 shaderc 运行库。Arch Linux 可用 ./install.sh --install-deps 安装。")
 
 
 def atomic_write(destination, content, mode=0o644):
@@ -77,9 +130,12 @@ def main():
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local")
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--skip-build", action="store_true", help="安装已有构建产物")
+    parser.add_argument("--install-deps", action="store_true", help="用 pacman 补齐 Arch 依赖及 wallpaperd 视频加速插件")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     prefix = args.prefix.expanduser().resolve()
+    if args.install_deps:
+        install_dependencies(args.profile, args.skip_build, args.dry_run)
     manifests = [ROOT / "niri/Cargo.toml", MANIFEST]
     commands = []
     for manifest, binary in zip(manifests, ("niri", "wallpaperd")):
@@ -97,6 +153,7 @@ def main():
             print(f"cd {shlex.quote(str(directory))} && {shlex.join(command)}")
         print(f"安装目录：{prefix}；跳过构建：{args.skip_build}")
         return
+    check_shaderc()
     strip_program = None
     if args.profile == "release":
         strip_program = shutil.which("strip") or shutil.which("llvm-strip")

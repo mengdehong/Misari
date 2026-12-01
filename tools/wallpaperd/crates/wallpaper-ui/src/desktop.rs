@@ -33,11 +33,15 @@ impl Desktop {
     fn new(
         page: Option<&str>,
         runtime: tokio::runtime::Handle,
+        inbox: (
+            async_channel::Sender<Message>,
+            async_channel::Receiver<Message>,
+        ),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (model, boot) = Model::new(page);
-        let (tx, rx) = async_channel::bounded(64);
+        let (tx, rx) = inbox;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(message) = rx.recv().await {
                 if this
@@ -133,13 +137,6 @@ impl Desktop {
                 self.page_scroll.set_offset(point(px(0.0), px(0.0)));
                 self.filter_scroll.set_offset(point(px(0.0), px(0.0)));
                 self.reset_grid();
-            }
-            Message::Tick => {
-                while let Some(page) = engine::activation() {
-                    if let Some(page) = Page::from_name(&page) {
-                        self.dispatch(Message::Navigate(page), window, cx);
-                    }
-                }
             }
             Message::Search(_) | Message::Sort(_) | Message::Page(_)
                 if !self.model.page.is_remote() =>
@@ -346,7 +343,11 @@ pub fn run(page: Option<String>, diagnose: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let _instance = match engine::single_instance(page.clone()) {
+    let inbox = async_channel::bounded(64);
+    let activate = inbox.0.clone();
+    let _instance = match engine::single_instance(page.clone(), move |name| {
+        Page::from_name(name).is_none_or(|page| activate.try_send(Message::Navigate(page)).is_ok())
+    }) {
         Ok(Some(file)) => file,
         Ok(None) => return Ok(()),
         Err(error) => {
@@ -392,7 +393,7 @@ pub fn run(page: Option<String>, diagnose: bool) -> anyhow::Result<()> {
             })
             .detach();
             let open = cx.open_window(options, |window, cx| {
-                let desktop = cx.new(|cx| Desktop::new(page.as_deref(), handle, window, cx));
+                let desktop = cx.new(|cx| Desktop::new(page.as_deref(), handle, inbox, window, cx));
                 cx.new(|cx| Root::new(desktop, window, cx))
             });
             match open {
