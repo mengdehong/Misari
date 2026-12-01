@@ -51,12 +51,15 @@ def atomic_write(destination, content, mode=0o644):
         Path(temporary).unlink(missing_ok=True)
 
 
-def atomic_copy(source, destination, mode):
+def atomic_copy(source, destination, mode, *, strip_program=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     os.close(fd)
     try:
-        shutil.copyfile(source, temporary)
+        if strip_program:
+            subprocess.run([strip_program, "--strip-debug", "-o", temporary, source], check=True)
+        else:
+            shutil.copyfile(source, temporary)
         os.chmod(temporary, mode)
         os.replace(temporary, destination)
     finally:
@@ -94,6 +97,11 @@ def main():
             print(f"cd {shlex.quote(str(directory))} && {shlex.join(command)}")
         print(f"安装目录：{prefix}；跳过构建：{args.skip_build}")
         return
+    strip_program = None
+    if args.profile == "release":
+        strip_program = shutil.which("strip") or shutil.which("llvm-strip")
+        if not strip_program:
+            raise RuntimeError("安装 release 版本需要 strip 或 llvm-strip，以移除 libcef.so 的调试信息。")
     if not args.skip_build:
         for directory, command in commands:
             subprocess.run(command, cwd=directory, check=True)
@@ -131,12 +139,17 @@ def main():
     for name in runtime_files + ["locales/en-US.pak"]:
         if not (cef_source / name).is_file():
             raise RuntimeError(f"缺少 Web 运行库文件：{cef_source / name}，请先构建启用 web 的 wallpaperd。")
-    atomic_copy(library, runtime / "libsteam_api.so", 0o755)
-    atomic_copy(ROOT / "tools/wallpaperd/crates/wallpaper-ui/assets/lucide/LICENSE", runtime / "LICENSE.lucide", 0o644)
     for name in runtime_files:
-        atomic_copy(cef_source / name, cef / name, 0o755 if name == "chrome-sandbox" else 0o644)
+        atomic_copy(
+            cef_source / name,
+            cef / name,
+            0o755 if name == "chrome-sandbox" else 0o644,
+            strip_program=strip_program if name == "libcef.so" else None,
+        )
     for source in (cef_source / "locales").glob("*.pak"):
         atomic_copy(source, cef / "locales" / source.name, 0o644)
+    atomic_copy(library, runtime / "libsteam_api.so", 0o755)
+    atomic_copy(ROOT / "tools/wallpaperd/crates/wallpaper-ui/assets/lucide/LICENSE", runtime / "LICENSE.lucide", 0o644)
     for name, source in binaries.items():
         atomic_copy(source, prefix / "bin" / name, 0o755)
     desktop = (ROOT / "packaging/misari-wallpaper.desktop").read_text()
