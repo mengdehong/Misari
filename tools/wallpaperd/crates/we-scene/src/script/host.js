@@ -53,8 +53,6 @@ function __weTrackedProxy(value,index,path,handlers) {
     return proxy;
 }
 function __weTrack(value,index,path) {
-    // Property scripts commonly return their input. Keep that handle instead of
-    // adding another setter trap on every frame.
     const tracked=__weTracked.get(value);
     if(tracked&&tracked.index===index&&tracked.path.length===path.length&&tracked.path.every((key,i)=>key===path[i]))return value;
     if(value instanceof WEVec) return __weTrackedProxy(value,index,path,{
@@ -127,10 +125,20 @@ function __weMakeLayer(raw,index) {
     });
 }
 function __wePath(object,path) { for(const key of path) object=object[key];return object; }
-function __weSetPath(object,path,value) {
+function __weSetPath(object,path,value,keepVector=false) {
     const parent=__wePath(object,path.slice(0,-1)),key=path[path.length-1];
-    if(parent[key]===value)return;
-    if(parent[key] instanceof WEVec) value=__weVector(value,parent[key]._n);
+    const current=parent[key];
+    if(current===value)return;
+    if(current instanceof WEVec) {
+        value=__weVector(value,current._n);
+        if(keepVector) {
+            for(let i=0;i<current._n;i++) {
+                const component=__weKeys[i];
+                if(!Object.is(current[component],value[component]))current[component]=value[component];
+            }
+            return;
+        }
+    }
     parent[key]=value;
 }
 function __weActivate(index) {
@@ -166,8 +174,12 @@ function __weCall(index,event,arg) {
     const previousEvent=__weCurrentEvent;__weCurrentEvent=event;
     try {
         const property=event==='init'||event==='update';
-        const result=fn(property?__wePath(thisLayer,script.path):arg,__wePath(thisLayer,script.path));
-        if(property&&result!==undefined) __weSetPath(thisLayer,script.path,result);
+        const current=__wePath(thisLayer,script.path);
+        // Scripts can keep the initial value as a baseline for later updates.
+        const vector=property&&current instanceof WEVec;
+        const value=vector?current.copy():current;
+        const result=fn(property?value:arg,value);
+        if(property&&result!==undefined) __weSetPath(thisLayer,script.path,result,vector&&result===value);
     } catch(error) {
         script.disabled=true;
         __weLog('SceneScript '+index+' '+event+': '+String(error)+'\n'+String(error.stack||''));
