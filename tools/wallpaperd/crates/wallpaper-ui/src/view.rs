@@ -1109,7 +1109,7 @@ impl View<'_, '_> {
                     .child(
                         div()
                             .relative()
-                            .child(preview(app, item, height, true))
+                            .child(preview(app, item, height, app.page != Page::Library))
                             .when(selected, |frame| {
                                 frame.child(
                                     div()
