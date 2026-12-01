@@ -476,6 +476,7 @@ impl Renderer {
         storage: Option<ScriptStorage>,
         initialize_scripts: bool,
     ) -> Result<Self> {
+        let _compiler_scope = crate::shader::CompilerScope;
         let assets = Assets::open(project, package, common)?;
         assets.select(properties);
         let mut scene = scene::Scene::load(&assets, properties)?;

@@ -16,9 +16,13 @@ mod renderer;
 mod session;
 mod store;
 mod thumbnails;
+#[cfg(feature = "ui")]
+mod ui_args;
 mod web;
 mod worker;
 
+#[cfg(feature = "ui")]
+use std::os::unix::process::CommandExt;
 use std::{
     io::{BufRead, BufReader, IsTerminal, Write},
     os::unix::net::UnixStream,
@@ -53,14 +57,7 @@ enum Command {
     Autostart,
     /// Open the wallpaper manager.
     #[cfg(feature = "ui")]
-    Ui {
-        /// Open a specific page.
-        #[arg(long)]
-        page: Option<String>,
-        /// Print the service and Steam status.
-        #[arg(long)]
-        diagnose: bool,
-    },
+    Ui(ui_args::UiArgs),
     /// List wallpapers by name and type; pipes retain the full JSON response.
     List {
         /// Print the full JSON response, including paths and project metadata.
@@ -160,6 +157,8 @@ enum Command {
     },
     Subscribe,
     #[command(hide = true)]
+    ProbeMpv,
+    #[command(hide = true)]
     RenderWorker {
         #[arg(long)]
         output: String,
@@ -208,7 +207,21 @@ fn main() -> Result<()> {
             }
         }
         #[cfg(feature = "ui")]
-        Command::Ui { page, diagnose } => Ok(wallpaper_ui::run(page, diagnose)?),
+        Command::Ui(ui_args::UiArgs { page, diagnose }) => {
+            let executable = std::env::current_exe()?.with_file_name("wallpaperd-ui");
+            let mut command = std::process::Command::new(&executable);
+            if let Some(page) = page {
+                command.arg(format!("--page={page}"));
+            }
+            if diagnose {
+                command.arg("--diagnose");
+            }
+            Err(command.exec()).with_context(|| format!("launching {}", executable.display()))
+        }
+        Command::ProbeMpv => {
+            println!("{}", wallpaper_media::capability());
+            Ok(())
+        }
         Command::RenderWorker { output } => {
             // This is a fresh child entry, before any application threads/CEF initialization.
             unsafe {

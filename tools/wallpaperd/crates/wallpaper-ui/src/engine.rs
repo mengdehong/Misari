@@ -211,7 +211,7 @@ pub fn autostart_enabled() -> bool {
 pub fn set_autostart(enabled: bool) -> Result<bool, String> {
     let path = autostart_path();
     if enabled {
-        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let executable = daemon_executable()?;
         let executable = executable
             .to_str()
             .filter(|path| !path.contains(['=', '\n', '\r']))
@@ -284,6 +284,12 @@ fn socket_path() -> PathBuf {
         .join("misari/wallpaperd.sock")
 }
 
+fn daemon_executable() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map(|path| path.with_file_name("wallpaperd"))
+        .map_err(|error| format!("无法定位 wallpaperd：{error}"))
+}
+
 fn connect(start: bool) -> Result<UnixStream, String> {
     let path = socket_path();
     match UnixStream::connect(&path) {
@@ -300,9 +306,7 @@ fn connect(start: bool) -> Result<UnixStream, String> {
     if let Ok(stream) = UnixStream::connect(&path) {
         return Ok(stream);
     }
-    let executable =
-        std::env::current_exe().map_err(|error| format!("无法定位 wallpaperd：{error}"))?;
-    let mut child = Command::new(executable)
+    let mut child = Command::new(daemon_executable()?)
         .arg("serve")
         .arg("--if-needed")
         .process_group(0)
@@ -804,7 +808,7 @@ fn prepare_thumbnail(path: &Path) -> Result<PathBuf, String> {
 /// Read-only diagnostics deliberately do not auto-start or alter the daemon.
 pub fn diagnose() -> Value {
     let response = status();
-    json!({"application":"Misari","socket":socket_path(),"daemon_executable":std::env::current_exe().ok(),
+    json!({"application":"Misari","socket":socket_path(),"daemon_executable":daemon_executable().ok(),
         "wayland_display":std::env::var("WAYLAND_DISPLAY").ok(),
         "session_type":std::env::var("XDG_SESSION_TYPE").ok(),
         "steam_installed":home().join("Share/Steam/steamapps/common/wallpaper_engine").is_dir(),

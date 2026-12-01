@@ -4,7 +4,10 @@ use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
+    time::{Duration, Instant},
 };
+
+mod shaderc;
 
 /// Shader inputs are determined by the rendering path, never by injected JSON keys.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -364,18 +367,43 @@ fn expand(
     Ok(expanded)
 }
 
+const COMPILER_IDLE: Duration = Duration::from_secs(5);
+
 thread_local! {
-    // Keep glslang's internal state alive across stages, material reloads and scene switches.
-    // Each rendering thread owns one compiler and releases it when the thread exits.
-    static SHADER_COMPILER: RefCell<Option<shaderc::Compiler>> = const { RefCell::new(None) };
+    static SHADER_COMPILER: RefCell<Option<(shaderc::Compiler, Instant)>> = const { RefCell::new(None) };
+}
+
+/// Releases the lazy compiler when a scene build finishes or fails.
+/// Runtime structure updates can reuse the compiler between frames.
+pub(crate) struct CompilerScope;
+
+impl Drop for CompilerScope {
+    fn drop(&mut self) {
+        SHADER_COMPILER.take();
+    }
+}
+
+/// Releases the current thread's idle shader compiler or returns its release deadline.
+pub fn maintain_shader_compiler(now: Instant) -> Option<Instant> {
+    SHADER_COMPILER.with_borrow_mut(|cached| {
+        let (_, deadline) = cached.as_ref()?;
+        if *deadline > now {
+            return Some(*deadline);
+        }
+        *cached = None;
+        None
+    })
 }
 
 fn lower(source: &str, stage: shaderc::ShaderKind) -> Result<String> {
-    SHADER_COMPILER.with_borrow_mut(|compiler| {
-        if compiler.is_none() {
-            *compiler = Some(shaderc::Compiler::new()?);
-        }
-        lower_with_compiler(compiler.as_ref().unwrap(), source, stage)
+    SHADER_COMPILER.with_borrow_mut(|cached| {
+        let compiler = match cached.take() {
+            Some((compiler, _)) => compiler,
+            None => shaderc::Compiler::new()?,
+        };
+        let result = lower_with_compiler(&compiler, source, stage);
+        *cached = Some((compiler, Instant::now() + COMPILER_IDLE));
+        result
     })
 }
 
@@ -389,31 +417,24 @@ fn lower_with_compiler(
         compile::{CompilableTarget, glsl::GlslVersion},
         targets::Glsl,
     };
-    let mut options = shaderc::CompileOptions::new()?;
-    options.set_target_env(
-        shaderc::TargetEnv::OpenGL,
-        shaderc::EnvVersion::OpenGL4_5 as u32,
-    );
-    options.set_auto_bind_uniforms(true);
-    options.set_auto_map_locations(true);
+    let compilation = compiler.opengl()?;
     let source = compat::identifiers(&compat::directives(source));
-    let preprocessed = compiler
-        .preprocess(&source, "we.glsl", "main", Some(&options))
-        .map_err(|e| shader_error(e, &source))?;
-    let source = hoist_uniforms(&preprocessed.as_text());
-    let binary =
-        match compiler.compile_into_spirv(&source, stage, "we.glsl", "main", Some(&options)) {
-            Ok(binary) => binary,
-            Err(original) => {
-                let converted = semantics::lower(&source).map_err(|error| {
-                    anyhow::anyhow!("{}\n{error:#}", shader_error(original, &source))
-                })?;
-                compiler
-                    .compile_into_spirv(&converted, stage, "we.glsl", "main", Some(&options))
-                    .map_err(|error| shader_error(error, &converted))?
-            }
-        };
-    let mut compiler = Compiler::<Glsl>::new(Module::from_words(binary.as_binary()))?;
+    let preprocessed = compilation
+        .preprocess(&source)
+        .map_err(|error| shader_error(error, &source))?;
+    let source = hoist_uniforms(&preprocessed);
+    let binary = match compilation.compile(&source, stage) {
+        Ok(binary) => binary,
+        Err(original) => {
+            let converted = semantics::lower(&source).map_err(|error| {
+                anyhow::anyhow!("{}\n{error:#}", shader_error(original, &source))
+            })?;
+            compilation
+                .compile(&converted, stage)
+                .map_err(|error| shader_error(error, &converted))?
+        }
+    };
+    let mut compiler = Compiler::<Glsl>::new(Module::from_words(binary.as_binary()?))?;
     // WE includes declare inputs for several renderer variants. Their unused
     // locations must not exhaust GLES's attribute limit in the chosen variant.
     let active = compiler.active_interface_variables()?;
@@ -503,7 +524,7 @@ fn hoist_uniforms(source: &str) -> String {
     )
 }
 
-fn shader_error(error: shaderc::Error, source: &str) -> anyhow::Error {
+fn shader_error(error: anyhow::Error, source: &str) -> anyhow::Error {
     let lines = source.lines().collect::<Vec<_>>();
     let mut indices = std::collections::BTreeSet::new();
     for line in error.to_string().lines() {
