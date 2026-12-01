@@ -128,13 +128,18 @@ impl Fixture {
     }
 
     pub fn add_client(&mut self) -> ClientId {
-        let (sock1, sock2) = UnixStream::pair().unwrap();
-        self.niri().insert_client(NewClient {
-            client: sock1,
-            restricted: false,
-            credentials_unknown: false,
-        });
+        self.add_client_with(|niri, client| {
+            niri.insert_client(NewClient {
+                client,
+                restricted: false,
+                credentials_unknown: false,
+            });
+        })
+    }
 
+    fn add_client_with(&mut self, insert: impl FnOnce(&mut Niri, UnixStream)) -> ClientId {
+        let (sock1, sock2) = UnixStream::pair().unwrap();
+        insert(self.niri(), sock1);
         let client = Client::new(sock2);
         let id = client.id;
 
@@ -183,4 +188,33 @@ impl State {
     pub fn client(&mut self, id: ClientId) -> &mut Client {
         self.clients.iter_mut().find(|c| c.id == id).unwrap()
     }
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn wayland_clients_see_only_their_seat() {
+    let mut fixture = Fixture::new();
+    let user = fixture.add_client();
+    let agent = fixture.add_client_with(|niri, client| {
+        niri.insert_agent_client(NewClient {
+            client,
+            restricted: true,
+            credentials_unknown: false,
+        });
+    });
+
+    let names = |fixture: &mut Fixture, id| {
+        fixture.roundtrip(id);
+        let mut names: Vec<_> = fixture
+            .client(id)
+            .state
+            .seats
+            .values()
+            .map(|seat| seat.name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&mut fixture, user), ["headless"]);
+    assert_eq!(names(&mut fixture, agent), ["niri-agent"]);
 }
