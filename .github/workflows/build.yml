@@ -2,7 +2,6 @@ name: Build packages
 
 on:
   push:
-    branches: [main]
     tags: ['misari-v*', 'wallpaperd-v*', 'galscaler-v*']
   workflow_dispatch:
     inputs:
@@ -149,6 +148,7 @@ jobs:
           path: packages
           name: galscaler-android-signed-${{ needs.plan.outputs.commit }}
       - name: Publish release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
@@ -164,11 +164,15 @@ jobs:
           if [[ "$COMPONENT" == galscaler ]]; then
             assets+=(packages/*.apk)
           fi
-          if [[ $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]; then
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -sc --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | min_by(.draft) // empty')
+          if [[ -z "$release" ]]; then
+            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --draft
+          elif jq -e '.draft' <<< "$release" > /dev/null; then
             gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
-          else
-            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            if jq -e '(.body // "") | test("\\S")' <<< "$release" > /dev/null; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            fi
           fi
 
   android:

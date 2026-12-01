@@ -27,7 +27,9 @@ misari 是个人维护的基于 niri 开发的桌面项目。
 
 ## 构建与发布
 
-- 推送组件 tag 自动触发正式发布，也可以手动指定已有的 tag。CI 按前缀选择组件，从 tag 指向的提交构建。同一提交可以对应多个组件的 tag。
-- Misari 和 wallpaperd 发布 Arch 包。GalScaler 发布同一 tag 构建的 Arch 包和正式签名的 Android APK。手动发布 GalScaler 时，选择该 tag 运行工作流。
-- 日常 Arch 构建和手动 Android 构建的试装包上传到对应的 Actions 运行。
+- 推送组件 tag 后，构建该组件在 tag 所指提交中的版本。同一提交可以对应多个组件的 tag。已有 tag 可手动重建，GalScaler 须在该 tag 上运行工作流。
+- Misari 和 wallpaperd 提供 Arch 安装包。GalScaler 同时提供 Arch 安装包和签名后的 Android 安装包。
+- 可提前在 GitHub Release 草稿中填写该组件的更新说明，安装包构建完后会一起公开。没有说明时，安装包留在草稿，填好说明后再发布。
+- 试装包从 Actions 手动构建，可选择全部 Arch 安装包或 GalScaler 的 Android 安装包。
 - 查找最新版本时按组件的 tag 前缀筛选。GitHub 的 `Latest` 标记以仓库为单位。
+- 关键取舍写进提交正文，版本变更按组件记在 GitHub Release，配置和用法更新到对应指南。
