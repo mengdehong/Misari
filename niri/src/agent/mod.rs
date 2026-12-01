@@ -1,8 +1,6 @@
-//! Agent seat: a second seat for automation that runs alongside the user's.
+//! Seat for applications connected to the agent Wayland socket.
 //!
-//! The seat is created at startup, after the user's seat: GTK 3 ignores seats that appear later,
-//! and clients that only handle one seat pick the first one, which stays the user's. It has its own
-//! pointer, keyboard focus, popup grabs and clipboard, so clicking and typing through it doesn't
+//! The agent seat has its own pointer, keyboard focus, popup grabs and clipboard, so input doesn't
 //! move the user's cursor or focus. All points are in window coordinates (see [`niri_ipc::agent`]),
 //! and the agent pointer lives in the target window's buffer coordinate space rather than in the
 //! global space, so actions don't depend on where the window is on screen.
@@ -12,7 +10,6 @@ mod receipt;
 mod takeover;
 
 use std::ffi::OsStr;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -36,8 +33,6 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::LoopHandle;
-use smithay::reexports::rustix::net::sockopt::socket_peercred;
-use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource as _};
 use smithay::utils::{IsAlive, Physical, Point, Rectangle, Scale, Size, Transform, SERIAL_COUNTER};
@@ -85,23 +80,6 @@ const CURSOR_TICK: Duration = Duration::from_millis(16);
 /// How long a launch waits for the app's first window.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Windows that the user's apps open this soon after an agent action don't take focus.
-const RECENT_ACTION: Duration = Duration::from_secs(5);
-
-/// Executable names of clients that must not see the agent seat.
-const HIDE_SEAT_FROM: &[&str] = &[
-    // gpui keeps the seat whose capabilities arrive last, taking the user's keyboard, pointer and
-    // input method away when the agent seat appears.
-    "zed-editor",
-    "wallpaperd",
-    // Input methods bind every seat. On the agent seat, they grab its keyboard as soon as an agent
-    // app focuses a text field, swallowing agent keys and sending unhandled ones back through a
-    // virtual keyboard that niri treats as the user's. The agent types without an input method
-    // anyway.
-    "fcitx5",
-    "ibus-wayland",
-];
-
 pub struct AgentState {
     seat: Seat<State>,
     popup_grab: Option<(WlSurface, PopupGrab<State>)>,
@@ -117,9 +95,6 @@ pub struct AgentState {
     /// Launches waiting for their first window.
     launches: Vec<(u64, Sender<Reply>)>,
     next_launch_id: u64,
-    /// Clients that agent actions recently went to, so that windows they open don't take the
-    /// user's focus.
-    recent_clients: Vec<(ClientId, Instant)>,
     /// Window that shows the agent cursor.
     cursor_window: Option<WlSurface>,
     /// Whether the agent cursor redraw timer runs.
@@ -135,22 +110,13 @@ impl AgentState {
         config: &Config,
         user_seat: &Seat<State>,
     ) -> Self {
-        let mut seat = seat_state.new_wl_seat_with_filter(display, SEAT_NAME, |client| {
-            client
-                .get_data::<ClientState>()
-                .is_none_or(|data| data.agent_client || !data.hide_agent_seat)
-        });
+        let mut seat = seat_state
+            .new_wl_seat_with_filter(display, SEAT_NAME, |client| !sees_user_seat(client));
 
-        // Agent apps type through the agent seat, which has no input method: the agent types
-        // without one, and input methods must not see it (see HIDE_SEAT_FROM). Their text inputs
-        // belong to the user's seat instead, so that the user's input method works in them while
-        // the user's keyboard focus is on them, which is when the user takes them over.
+        // Agent text inputs use the user's seat so IME follows the user's keyboard focus.
         let user_seat = user_seat.clone();
         set_text_input_seat_redirect(&seat, move |client| {
-            let agent_client = client
-                .get_data::<ClientState>()
-                .is_some_and(|data| data.agent_client);
-            agent_client.then(|| user_seat.clone())
+            (!sees_user_seat(client)).then(|| user_seat.clone())
         });
 
         // Same layout as the user's keyboard, so key combinations resolve the same way.
@@ -183,7 +149,6 @@ impl AgentState {
             socket_name: None,
             launches: Vec::new(),
             next_launch_id: 0,
-            recent_clients: Vec::new(),
             cursor_window: None,
             cursor_timer: false,
             takeover: Default::default(),
@@ -229,27 +194,11 @@ pub fn sees_user_seat(client: &Client) -> bool {
         .is_none_or(|data| !data.agent_client)
 }
 
-/// Whether a surface belongs to an app launched for the agent.
+/// Whether a surface belongs to a client connected through the agent socket.
 pub fn is_agent_surface(surface: &WlSurface) -> bool {
-    surface.client().is_some_and(|client| {
-        client
-            .get_data::<ClientState>()
-            .is_some_and(|data| data.agent_client)
-    })
-}
-
-/// Whether the agent seat should be hidden from a newly connected client.
-pub fn hides_agent_seat(stream: &UnixStream, config: &Config) -> bool {
-    let Some(name) = client_executable_name(stream) else {
-        return false;
-    };
-
-    let hide =
-        HIDE_SEAT_FROM.contains(&name.as_str()) || config.agent.hide_seat_from.contains(&name);
-    if hide {
-        debug!("hiding the agent seat from {name}");
-    }
-    hide
+    surface
+        .client()
+        .is_some_and(|client| !sees_user_seat(&client))
 }
 
 /// The agent launch a process came from, by its environment.
@@ -260,15 +209,6 @@ fn launch_id_of(pid: i32) -> Option<u64> {
         .split(|b| *b == 0)
         .find_map(|var| var.strip_prefix(prefix.as_bytes()))
         .and_then(|value| std::str::from_utf8(value).ok()?.parse().ok())
-}
-
-fn client_executable_name(stream: &UnixStream) -> Option<String> {
-    let cred = socket_peercred(stream).ok()?;
-    let pid = cred.pid.as_raw_nonzero().get();
-    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let name = exe.file_name()?.to_str()?;
-    // The link of a replaced binary ends with " (deleted)".
-    Some(name.trim_end_matches(" (deleted)").to_owned())
 }
 
 /// What a pointer action does once the pointer is at its point.
@@ -342,11 +282,6 @@ impl State {
             AgentAction::Key { id, .. } | AgentAction::Type { id, .. } => (*id, Device::Keyboard),
         };
 
-        if let Err(err) = self.agent_check_takeover() {
-            let _ = reply.try_send(Err(err));
-            return;
-        }
-
         let target = match self.agent_target(id, device) {
             Ok(target) => target,
             Err(err) => {
@@ -354,13 +289,12 @@ impl State {
                 return;
             }
         };
-        let before = self.agent_snapshot(id);
-
-        if let Some(client) = target.toplevel.client() {
-            let agent = self.agent();
-            agent.recent_clients.retain(|(c, _)| *c != client.id());
-            agent.recent_clients.push((client.id(), Instant::now()));
+        if let Err(err) = self.agent_check_takeover() {
+            let _ = reply.try_send(Err(err));
+            return;
         }
+
+        let before = self.agent_snapshot(id);
 
         // Pointer actions first move the pointer; what they do at the destination may have to
         // wait for the client to take in the pointer entering a new surface.
@@ -500,27 +434,10 @@ impl State {
         }
     }
 
-    /// Whether a newly mapped window comes from the agent and must not take the user's focus.
-    ///
-    /// That's every window of agent apps, and windows that the user's apps open shortly after an
-    /// agent action, like a dialog the agent clicked open.
-    pub fn agent_opened(&mut self, toplevel: &ToplevelSurface) -> bool {
+    /// Whether an agent window opens without taking the user's focus.
+    pub fn agent_opened(&self, toplevel: &ToplevelSurface) -> bool {
         let surface = toplevel.wl_surface();
-        if is_agent_surface(surface) {
-            // Dialogs of an agent app that the user operates come up as usual.
-            return !self.agent_user_operates(surface);
-        }
-
-        let Some(agent) = &mut self.niri.agent else {
-            return false;
-        };
-        agent
-            .recent_clients
-            .retain(|(_, at)| at.elapsed() < RECENT_ACTION);
-        let Some(client) = surface.client() else {
-            return false;
-        };
-        agent.recent_clients.iter().any(|(c, _)| *c == client.id())
+        is_agent_surface(surface) && !self.agent_user_operates(surface)
     }
 
     fn agent_launch(&mut self, command: Vec<String>, reply: Sender<Reply>) {
@@ -638,8 +555,12 @@ impl State {
             toplevel: mapped.toplevel().wl_surface().clone(),
         };
 
-        // Clients that only handle one seat never bind the agent's pointer or keyboard; input sent
-        // to them would silently go nowhere.
+        if !is_agent_surface(&target.toplevel) {
+            return Err(format!(
+                "window {id} belongs to the user seat. Open an agent window with `niri msg agent launch`"
+            ));
+        }
+
         let seat = self.agent_seat();
         let listens = self
             .niri
@@ -662,9 +583,7 @@ impl State {
                 Device::Pointer => "pointer",
                 Device::Keyboard => "keyboard",
             };
-            return Err(format!(
-                "window {id} doesn't listen to the agent {device}: its app only handles one seat"
-            ));
+            return Err(format!("window {id} hasn't bound the agent {device}"));
         }
 
         Ok(target)

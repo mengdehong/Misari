@@ -100,6 +100,7 @@ pub struct LayerSurface {
 
 #[derive(Debug, Default)]
 pub struct Seat {
+    pub name: String,
     pub keyboard: Option<Keyboard>,
 }
 
@@ -721,7 +722,7 @@ impl Dispatch<WlSeat, ()> for State {
                     }
                 }
             }
-            wl_seat::Event::Name { .. } => (),
+            wl_seat::Event::Name { name } => state.seats.get_mut(seat).unwrap().name = name,
             _ => unreachable!(),
         }
     }
