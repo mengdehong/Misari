@@ -3,6 +3,7 @@ name = "wallpaperd"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
+default-run = "wallpaperd"
 
 [workspace]
 members = ["crates/wallpaper-media", "crates/we-scene", "crates/we-web", "crates/wallpaper-ui"]
@@ -57,6 +58,11 @@ strip = "symbols"
 tempfile = "3"
 wayland-protocols-wlr = { version = "0.3", features = ["server", "client"] }
 wayland-server = "0.31"
+
+[[bin]]
+name = "wallpaperd-ui"
+path = "src/ui_main.rs"
+required-features = ["ui"]
 
 [[test]]
 name = "web_audio"

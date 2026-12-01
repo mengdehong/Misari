@@ -88,9 +88,9 @@ def main():
             command.append("--release")
         if args.target_dir:
             command.extend(["--target-dir", str(args.target_dir.expanduser().resolve())])
-        if manifest == MANIFEST:
-            command.extend(["--features", "ui,web"])
         command.extend(["--bin", binary])
+        if manifest == MANIFEST:
+            command.extend(["--features", "ui,web", "--bin", "wallpaperd-ui"])
         commands.append((manifest.parent, command))
     if args.dry_run:
         for directory, command in commands:
@@ -109,21 +109,22 @@ def main():
     target = targets[1]
     binaries = {
         "niri": targets[0] / args.profile / "niri",
+        "wallpaperd-ui": target / args.profile / "wallpaperd-ui",
         "wallpaperd": target / args.profile / "wallpaperd",
     }
     for name, path in binaries.items():
         if not path.is_file():
             raise RuntimeError(f"尚未构建 {name}：{path}")
     library = steam_library(target, args.profile)
-    if args.skip_build:
-        env = dict(os.environ)
-        library_path = env.get("LD_LIBRARY_PATH")
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(
-            [str(library.parent), library_path] if library_path else [str(library.parent)]
-        )
-        result = subprocess.run([binaries["wallpaperd"], "ui", "--help"], env=env, stdout=subprocess.DEVNULL)
+    env = dict(os.environ)
+    library_path = env.get("LD_LIBRARY_PATH")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        [str(library.parent), library_path] if library_path else [str(library.parent)]
+    )
+    for command in ([binaries["wallpaperd"], "ui"], [binaries["wallpaperd-ui"]]):
+        result = subprocess.run([*command, "--help"], env=env, stdout=subprocess.DEVNULL)
         if result.returncode:
-            raise RuntimeError("已有 wallpaperd 无法运行 UI，请重新构建后安装。")
+            raise RuntimeError(f"{command[0].name} 无法运行 UI，请重新构建后安装。")
     wallpaperd = prefix / "bin/wallpaperd"
     runtime = prefix / "lib/wallpaperd"
     cef = runtime / "web"

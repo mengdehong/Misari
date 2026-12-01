@@ -80,7 +80,7 @@ build() {
   export CXXFLAGS="${CXXFLAGS} -ffile-prefix-map=$srcdir=."
   cd "$srcdir/$_srcname/tools/wallpaperd" || return
   CEF_PATH="$srcdir/$_cef_archive" \
-    cargo build --frozen --release --features ui,web --bin wallpaperd \
+    cargo build --frozen --release --features ui,web --bin wallpaperd --bin wallpaperd-ui \
       --target-dir "$srcdir/target-wallpaperd"
 }
 
@@ -93,6 +93,7 @@ import subprocess
 import sys
 
 binary, runtime = (Path(arg).resolve() for arg in sys.argv[1:])
+ui = binary.with_name("wallpaperd-ui")
 for name in (
     "libcef.so", "libvk_swiftshader.so", "libvulkan.so.1",
     "chrome_100_percent.pak", "chrome_200_percent.pak", "resources.pak",
@@ -120,7 +121,7 @@ getattr(ctypes.CDLL("libshaderc_shared.so.1"), "shaderc_compiler_initialize")
 env = os.environ.copy()
 env.pop("LD_LIBRARY_PATH", None)
 env.pop("LD_PRELOAD", None)
-for path in (binary, runtime / "libcef.so"):
+for path in (binary, ui, runtime / "libcef.so"):
     linked = subprocess.run(
         ["ldd", str(path)], env=env, check=True, capture_output=True, text=True,
     ).stdout
@@ -134,7 +135,8 @@ if located.resolve() != runtime / "libcef.so":
 cef = ctypes.CDLL(str(runtime / "libcef.so"))
 getattr(cef, "cef_execute_process")
 subprocess.run([str(binary), "ui", "--help"], env=env, check=True, stdout=subprocess.DEVNULL)
-print(f"wallpaperd runtime OK: libmpv {version >> 16}.{version & 0xffff}, EGL/GLES, PulseAudio, CEF")
+subprocess.run([str(ui), "--help"], env=env, check=True, stdout=subprocess.DEVNULL)
+print(f"wallpaperd runtime OK: libmpv {version >> 16}.{version & 0xffff}, EGL/GLES, PulseAudio, CEF, UI")
 PY
 }
 
@@ -148,6 +150,7 @@ package() {
   fi
   steam=$(find "$release/build" -path '*/out/libsteam_api.so' -print -quit)
   install -Dm755 "$release/wallpaperd" "$pkgdir/usr/bin/wallpaperd"
+  install -Dm755 "$release/wallpaperd-ui" "$pkgdir/usr/bin/wallpaperd-ui"
   install -Dm755 "$steam" "$pkgdir/usr/lib/wallpaperd/libsteam_api.so"
   install -d "$runtime" || return
   for library in "$cef"/lib*.so*; do
