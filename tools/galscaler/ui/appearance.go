@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"time"
@@ -12,72 +14,11 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-type palette struct {
-	theme                                  *ui.Theme
-	canvas, panel, raised, line            ui.Color
-	heading, ink, muted, accent, selection ui.Color
-	sky, actionFrom, actionTo              ui.Color
-	shadow, live, gold, failure            ui.Color
-}
-
 const (
 	controlRadius = 9
 	panelRadius   = 16
 	dialogRadius  = 20
 )
-
-var day = newPalette(false, palette{
-	canvas: ui.Hex("#f8fbfe"), panel: ui.Hex("#ffffff"), raised: ui.Hex("#eff5fa"), line: ui.Hex("#e4edf5"),
-	heading: ui.Hex("#23374a"), ink: ui.Hex("#23374a"), muted: ui.Hex("#576d80"),
-	accent: ui.Hex("#366b98"), selection: ui.Hex("#477fab"),
-	sky: ui.Hex("#e6f3fd"), actionFrom: ui.Hex("#3b75a5"), actionTo: ui.Hex("#3b6c9e"),
-	shadow: ui.Hex("#172c41"), live: ui.Hex("#356b58"), gold: ui.Hex("#8b591b"), failure: ui.Hex("#a44554"),
-})
-
-var night = newPalette(true, palette{
-	canvas: ui.Hex("#171f2b"), panel: ui.Hex("#1d2836"), raised: ui.Hex("#253448"), line: ui.Hex("#344457"),
-	heading: ui.Hex("#eef5fb"), ink: ui.Hex("#eef5fb"), muted: ui.Hex("#afc0d1"),
-	accent: ui.Hex("#a9cfee"), selection: ui.Hex("#9cccf3"),
-	sky: ui.Hex("#294357"), actionFrom: ui.Hex("#316996"), actionTo: ui.Hex("#3a5d91"),
-	shadow: ui.Hex("#0a111b"), live: ui.Hex("#9ecdb8"), gold: ui.Hex("#efbf83"), failure: ui.Hex("#ffadb7"),
-})
-
-func newPalette(dark bool, p palette) *palette {
-	t := ui.LightTheme()
-	if dark {
-		t = ui.DarkTheme()
-	}
-	t = t.WithAccent(p.accent)
-	t.Background = p.canvas
-	t.Surface = p.raised
-	t.SurfaceHover = p.raised.Mix(p.selection, .12)
-	t.SurfacePressed = p.raised.Mix(p.selection, .23)
-	t.Border = p.line
-	t.Text = p.ink
-	t.TextMuted = p.muted
-	t.InactiveAccent = p.accent
-	t.Selection = p.selection.Alpha(.30)
-	t.Focus = p.selection
-	t.Inverse = p.heading
-	t.InverseText = p.panel
-	t.Success = p.live
-	t.Warning = p.gold
-	t.Danger = p.failure
-	t.Scrollbar = p.muted.Alpha(.36)
-	t.ScrollbarWidth = 5
-	t.Font = "Noto Sans CJK SC"
-	t.FontSize = 14
-	t.Radius = controlRadius
-	p.theme = t
-	return &p
-}
-
-func skin(c *ui.Context) *palette {
-	if c.Theme().Dark {
-		return night
-	}
-	return day
-}
 
 var forceReducedMotion = os.Getenv("GALSCALER_REDUCE_MOTION") == "1"
 
@@ -142,18 +83,25 @@ const (
 )
 
 type backgroundSettings struct {
-	Custom bool    `json:"custom"`
-	Path   string  `json:"path,omitempty"`
-	Blur   float64 `json:"blur"`
-	Shade  float64 `json:"shade"`
-	Zoom   float64 `json:"zoom"`
+	Custom           bool    `json:"custom"`
+	Path             string  `json:"path,omitempty"`
+	FollowBackground bool    `json:"follow_background,omitempty"`
+	Blur             float64 `json:"blur"`
+	Shade            float64 `json:"shade"`
+	Zoom             float64 `json:"zoom"`
+}
+
+type backgroundImage struct {
+	bitmap *ui.Bitmap
+	colors palettes
 }
 
 type appearance struct {
 	backgroundSettings
-	image               *ui.Bitmap
+	image               *backgroundImage
 	imageErr, configErr string
 	picking, dirty      bool
+	dark                bool
 }
 
 func appearancePath() (string, error) {
@@ -223,12 +171,21 @@ func (a *appearance) writeSettings() error {
 	return os.Rename(f.Name(), path)
 }
 
-func readBackground(path string) (*ui.Bitmap, error) {
+func readBackground(path string) (*backgroundImage, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return ui.DecodeBitmapScaled(data, 4096)
+	bitmap, err := ui.DecodeBitmapScaled(data, 4096)
+	if err != nil {
+		return nil, err
+	}
+	// Bitmap handles JPEG orientation and scaling but doesn't expose pixels.
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	return &backgroundImage{bitmap, imagePalettes(src)}, nil
 }
 
 func (a *appearance) pick(win *mygo.Window) {
@@ -239,7 +196,7 @@ func (a *appearance) pick(win *mygo.Window) {
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(options)
-		var picture *ui.Bitmap
+		var picture *backgroundImage
 		if err == nil && len(paths) > 0 {
 			picture, err = readBackground(paths[0])
 		}
@@ -258,15 +215,27 @@ func (a *appearance) pick(win *mygo.Window) {
 
 func (a *appearance) active() bool { return a.Custom && a.image != nil }
 
+func (a *appearance) palette(dark bool) *palette {
+	if a.FollowBackground && a.active() {
+		return a.image.colors.forMode(dark)
+	}
+	return defaultPalette
+}
+
 func (a *appearance) backdrop(c *ui.Context) {
 	blur, zoom := float32(a.Blur), float32(a.Zoom)
 	margin := 3 * blur
-	image := a.image
+	image := a.image.bitmap
 	ui.Box(c.Key("background")).Absolute().Fill().Clip().ZIndex(-1).PassThrough().AccessHidden(true).Children(func() {
 		ui.Box(c).Absolute().Left(-margin).Right(-margin).Top(-margin).Bottom(-margin).Clip().Blur(blur).Draw(func(p *ui.Painter, r ui.Rect) {
 			paintBackground(p, r, image, margin, zoom)
 		})
-		ui.Box(c).Absolute().Fill().Background(skin(c).canvas.Alpha(float32(a.Shade / 100)))
+		fog := ui.Hex("#F2F3F6")
+		if a.dark {
+			fog = ui.Hex("#1D2029")
+		}
+		shade := float32(a.Shade / 100)
+		ui.Box(c).Absolute().Fill().Background(fog.Alpha(shade))
 	})
 }
 
@@ -292,21 +261,33 @@ func (a *appearance) view(c *ui.Context, win *mygo.Window) {
 	p := skin(c)
 	before := a.backgroundSettings
 	pressed := false
-	settingsGroup(c).MaxWidth(720).Children(func() {
+	settingsGroup(c).Children(func() {
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			settingsHeading(c, iImage, "应用背景")
+			settingsHeading(c, iImage, "界面外观")
 		})
 		rule(c)
-		const standard, custom = "默认背景", "自定义图片"
+		const standard, custom = "默认", "自定义图片"
 		mode := standard
 		if a.Custom {
 			mode = custom
 		}
 		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "背景来源").Grow(1)
+			ui.Text(c, "背景").Grow(1)
 			if ui.Select(c.Key("background-mode"), &mode, []string{standard, custom}).
-				Label("背景来源").Width(225).Height(36).Disabled(a.picking).Changed() {
+				Label("背景").Width(184).Height(36).Disabled(a.picking).Changed() {
 				a.Custom = mode == custom
+			}
+		})
+		const defaultColor, followColor = "默认", "跟随背景"
+		colorMode := defaultColor
+		if a.FollowBackground {
+			colorMode = followColor
+		}
+		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "主题颜色").Grow(1)
+			if ui.Select(c.Key("color-mode"), &colorMode, []string{defaultColor, followColor}).
+				Label("主题颜色").Width(184).Height(36).Changed() {
+				a.FollowBackground = colorMode == followColor
 			}
 		})
 		if a.Custom {
@@ -319,7 +300,7 @@ func (a *appearance) view(c *ui.Context, win *mygo.Window) {
 					}
 				})
 				if a.image != nil {
-					ui.Image(c, a.image).Size(86, 48).Fit(ui.Cover).Radius(6).Clip().AccessHidden(true)
+					ui.Image(c, a.image.bitmap).Size(72, 42).Fit(ui.Cover).Radius(6).Clip().AccessHidden(true)
 				}
 				if actionButton(c.Key("pick-background"), iImage, "选择图片", false).Height(34).Disabled(a.picking).Clicked() {
 					a.pick(win)
@@ -355,6 +336,9 @@ func (a *appearance) view(c *ui.Context, win *mygo.Window) {
 			small(c, a.configErr).TextColor(p.failure).FillWidth()
 		}
 	})
+	if before.FollowBackground != a.FollowBackground || before.Custom != a.Custom || before.Path != a.Path {
+		c.Invalidate()
+	}
 	a.dirty = a.dirty || before != a.backgroundSettings
 	if a.dirty && !pressed {
 		a.save()

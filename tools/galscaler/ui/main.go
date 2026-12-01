@@ -105,7 +105,6 @@ type editorMode uint8
 const (
 	addGame editorMode = iota
 	editGame
-	editQuality
 )
 
 type editor struct {
@@ -116,7 +115,7 @@ type editor struct {
 	Launch                                    launchDraft
 	Directory                                 string
 	Scan                                      *inspection
-	Pending, LaunchTab, Expert, CoverEdited   bool
+	Pending, LaunchOpen, CoverEdited          bool
 	CoverSearch                               string
 	CoverCandidates                           []coverCandidate
 }
@@ -132,7 +131,6 @@ type app struct {
 	selected                       uint64
 	query                          string
 	settingsOpen                   bool
-	settingsTab                    int
 	connected, busy, polling       bool
 	refreshAgain                   bool
 	connectionError                string
@@ -142,6 +140,7 @@ type app struct {
 	defaults                       *launchSettings
 	settingsDraft                  launchDraft
 	settingsCustomOutput           bool
+	settingsSaving                 bool
 	settingsSaved                  time.Time
 	lan                            *lanStatus
 	lanError, lanPassword          string
@@ -295,7 +294,7 @@ func (a *app) refresh() {
 		return
 	}
 	a.polling = true
-	readLan := a.settingsOpen && a.settingsTab == 2
+	readLan := a.settingsOpen
 	go func() {
 		data, gerr := call(object{"op": "library"})
 		status, serr := call(object{"op": "status"})
@@ -461,11 +460,13 @@ func (a *app) send(request object) {
 		return
 	}
 	a.busy = true
+	a.settingsSaving = request["op"] == "set_settings"
 	a.err = ""
 	go func() {
 		value, err := call(request)
 		a.win.Update(func() {
 			a.busy = false
+			a.settingsSaving = false
 			if err != nil {
 				a.err = err.Error()
 				return
@@ -640,7 +641,7 @@ func (a *app) openEditor(mode editorMode) {
 			return
 		}
 		a.draft = editor{
-			LaunchTab: mode == editQuality, ID: g.ID, Name: g.Name, Executable: g.Executable,
+			ID: g.ID, Name: g.Name, Executable: g.Executable,
 			Launch: form(g.launchSettings), Arguments: jsonString(g.Arguments), Prefix: g.Prefix,
 		}
 		a.draft.SavedOutput = a.draft.Launch.Output

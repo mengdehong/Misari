@@ -122,7 +122,7 @@ func outputOptions(display resolution, inherited, saved, draft string) []resolut
 	var choices []resolutionOption
 	if inherited != "" {
 		r, _ := parseResolution(inherited)
-		choices = append(choices, resolutionOption{"", "使用全局 · " + r.pixels()})
+		choices = append(choices, resolutionOption{"", "全局 · " + r.pixels()})
 	}
 	add := func(r resolution) {
 		value := r.String()

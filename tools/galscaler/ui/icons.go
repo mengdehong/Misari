@@ -39,7 +39,6 @@ const (
 	iDisconnected icon = "\ue461" // unplug
 	iNetwork      icon = "\ue128" // network
 	iRefresh      icon = "\ue148" // refresh-cw
-	iMore         icon = "\ue0ba" // ellipsis
 	iGrid         icon = "\ue104" // layout-grid
 	iList         icon = "\ue10b" // list
 	iMinus        icon = "\ue11f" // minus
@@ -96,7 +95,7 @@ func primaryButton(c *ui.Context, label string) ui.Element {
 	} else if b.Hovered() {
 		from, to = from.Mix(p.panel, .035), to.Mix(p.panel, .035)
 	}
-	return b.Gradient(from, to, 115).Border(0, ui.Transparent).TextColor(ui.Hex("#ffffff"))
+	return b.Gradient(from, to, 115).Border(0, ui.Transparent).TextColor(p.actionInk)
 }
 
 func quietButton(c *ui.Context, b ui.Element) ui.Element {

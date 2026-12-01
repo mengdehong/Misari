@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -41,7 +42,9 @@ func badge(c *ui.Context, label string, color ui.Color) {
 	})
 }
 func (a *app) view(c *ui.Context) {
-	p := skin(c)
+	a.appearance.dark = c.Theme().Dark
+	p := a.appearance.palette(a.appearance.dark)
+	framePalette = p
 	c.SetTheme(p.theme)
 	if forceReducedMotion {
 		c.DisableAnimations()
@@ -61,9 +64,7 @@ func (a *app) view(c *ui.Context) {
 		}
 		if c.Shortcut(ui.Ctrl, ui.KeyEnter) {
 			if a.settingsOpen {
-				if a.settingsTab == 0 {
-					a.saveSettings()
-				}
+				a.saveSettings()
 			} else {
 				a.launchOrStop()
 			}
@@ -173,11 +174,11 @@ const toolbarHeight = 56
 func (a *app) toolbar(c *ui.Context, width float32) {
 	p := skin(c)
 	bar := ui.Row(c).FillWidth().Height(toolbarHeight).Padding(0, 18).Gap(8).AlignItems(ui.Center)
+	opacity := float32(1)
 	if a.appearance.active() {
-		bar.Background(p.panel.Alpha(.82))
-	} else {
-		bar.Background(p.panel)
+		opacity = .88
 	}
+	bar.Gradient(p.panel.Alpha(opacity), p.panel.Mix(p.title, .60).Alpha(opacity), 105)
 	bar.Children(func() {
 		ui.Row(c).FillHeight().Gap(10).AlignItems(ui.Center).DragWindow().Children(func() {
 			brandTile(c)
@@ -197,6 +198,9 @@ func (a *app) toolbar(c *ui.Context, width float32) {
 			}
 			if iconButton(c.Key("global-settings"), iGear, "全局设置").Size(34, 34).Clicked() {
 				a.settingsOpen = true
+				if a.polling {
+					a.refreshAgain = true
+				}
 				a.reload()
 			}
 		}
@@ -261,7 +265,11 @@ func (a *app) library(c *ui.Context, width, height float32) {
 		library.Draw(func(draw *ui.Painter, r ui.Rect) {
 			draw.FillRadialGradient(r, ui.RadialGradient{
 				Center: ui.Point{X: .99, Y: .01}, Radius: min(width*.66, height*.78),
-				Stops: []ui.GradientStop{{Color: p.sky, At: 0}, {Color: p.sky.Alpha(0), At: 1}},
+				Stops: []ui.GradientStop{{Color: p.sky, At: 0}, {Color: p.sky.Alpha(0), At: 1}}, Oklab: true,
+			}, 0)
+			draw.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: .02, Y: .99}, Radius: min(width*.76, height*1.1),
+				Stops: []ui.GradientStop{{Color: p.mist, At: 0}, {Color: p.mist.Alpha(0), At: 1}}, Oklab: true,
 			}, 0)
 			if !a.settingsOpen {
 				paintStar(draw, r.X+r.W*.06, r.Y+r.H*.58, 4, p.selection.Alpha(.24))
@@ -284,7 +292,7 @@ func (a *app) library(c *ui.Context, width, height float32) {
 				Fit(ui.Contain).Opacity(opacity).AccessHidden(true).PassThrough()
 			foliageSize := artSize * .83
 			ui.Image(c, a.foliage).Absolute().Top(min(92, height*.11)).Right(0).Size(foliageSize, foliageSize).ZIndex(-1).
-				Fit(ui.Contain).Opacity(opacity * .7).AccessHidden(true).PassThrough()
+				Fit(ui.Contain).Grayscale().Opacity(opacity * .7).AccessHidden(true).PassThrough()
 		}
 		ui.Column(c).Fill().MaxWidth(1640).AlignSelf(ui.Center).
 			Padding(top, padding, 16, padding).Gap(gap).Children(func() {
@@ -318,7 +326,7 @@ func (a *app) library(c *ui.Context, width, height float32) {
 				usedWidth = max(usedWidth, row.width)
 			}
 			ui.Row(c).FillWidth().Grow(1).MinHeight(0).Gap(gutter).AlignItems(ui.Stretch).Children(func() {
-				a.shelf(c, library, rows, coverHeight, usedWidth+2*shelfInset, density, a.listView)
+				a.shelf(c, library, rows, coverHeight, usedWidth+2*shelfInset, a.listView)
 				if current := a.current(); current != nil {
 					a.work(c, current, detailWidth)
 				}
@@ -329,12 +337,13 @@ func (a *app) library(c *ui.Context, width, height float32) {
 
 func (a *app) shelfHeader(c *ui.Context, count int, width float32, controls bool) {
 	p := skin(c)
-	ui.Row(c).Width(width).Height(38).AlignSelf(ui.Center).AlignItems(ui.Center).Gap(10).Children(func() {
-		ui.Text(c, "游戏库").FontSize(27).FontWeight(650).TextColor(p.heading).NoWrap()
+	ui.Row(c).Width(width).Height(38).AlignSelf(ui.Center).AlignItems(ui.Center).
+		Padding(0, shelfInset).Gap(10).Children(func() {
+		a.shelfText(c, "游戏库").FontSize(27).FontWeight(650).NoWrap()
 		if !controls {
 			return
 		}
-		small(c, fmt.Sprintf("%d 部作品", count)).NoWrap()
+		a.shelfText(c, fmt.Sprintf("%d 部作品", count)).FontSize(12).NoWrap()
 		ui.Spacer(c)
 		for _, option := range []struct {
 			list  bool
@@ -426,7 +435,11 @@ func (a *app) searchBox(c *ui.Context, width float32) {
 func (a *app) emptyLibrary(c *ui.Context) {
 	p := skin(c)
 	ui.Box(c).Grow(1).FillWidth().Center().Children(func() {
-		ui.Column(c).Gap(12).AlignItems(ui.Center).Children(func() {
+		content := ui.Column(c).Gap(12).AlignItems(ui.Center)
+		if a.appearance.active() {
+			content.Padding(18, 24).Radius(panelRadius).Background(p.panel.Alpha(.94))
+		}
+		content.Children(func() {
 			code, title := iLibrary, "游戏库还是空的"
 			switch {
 			case a.connectionError != "" && len(a.games) == 0:
@@ -512,7 +525,7 @@ func (a *app) shelfRows(games []game, width, height float32, density int, list b
 	return rows, coverHeight
 }
 
-func (a *app) shelf(c *ui.Context, library ui.Element, rows []shelfRow, coverHeight, width float32, density int, list bool) {
+func (a *app) shelf(c *ui.Context, library ui.Element, rows []shelfRow, coverHeight, width float32, list bool) {
 	scroll := ui.Scroll(c.Key("covers")).TrackScroll(&a.libraryScroll).Width(width).Shrink(0).MinHeight(0).
 		Label("游戏封面").Role(ui.RoleListBox)
 	if !a.editOpen && !a.confirmOpen && !a.logOpen {
@@ -540,7 +553,7 @@ func (a *app) shelf(c *ui.Context, library ui.Element, rows []shelfRow, coverHei
 			for _, row := range rows {
 				ui.Row(c.Key(row.cards[0].ID)).FillWidth().Gap(shelfGap).AlignItems(ui.Start).Children(func() {
 					for _, card := range row.cards {
-						a.tile(c.Key(card.ID), card, coverHeight, density, list)
+						a.tile(c.Key(card.ID), card, coverHeight, list)
 					}
 				})
 			}
@@ -585,7 +598,19 @@ func shelfNeighbor(rows []shelfRow, id uint64, key ui.Key) uint64 {
 	return id
 }
 
-func (a *app) tile(c *ui.Context, card shelfCard, coverHeight float32, density int, list bool) {
+func (a *app) shelfText(c *ui.Context, label string) ui.Element {
+	color, shadow := ui.Hex("#252832"), ui.RGBA(255, 255, 255, .65)
+	if a.appearance.active() && a.appearance.dark {
+		color, shadow = ui.Hex("#ECEEF2"), ui.RGBA(0, 0, 0, .75)
+	}
+	text := ui.Text(c, label).TextColor(color)
+	if a.appearance.active() {
+		text.TextShadow(0, 1, 3, shadow)
+	}
+	return text
+}
+
+func (a *app) tile(c *ui.Context, card shelfCard, coverHeight float32, list bool) {
 	p := skin(c)
 	g := &card.game
 	tile := ui.ButtonBase(c).Width(card.width).Shrink(0).Padding(0).AlignItems(ui.Start).
@@ -616,12 +641,14 @@ func (a *app) tile(c *ui.Context, card shelfCard, coverHeight float32, density i
 			row := ui.Row(c).FillWidth().Padding(4, 10, 4, 6).Gap(10).Radius(6).AlignItems(ui.Center)
 			if hovered || selected {
 				row.Background(p.raised)
+			} else if a.appearance.active() {
+				row.Background(p.panel.Alpha(.94))
 			}
 			row.Children(func() {
 				if selected {
 					ui.Box(c).Absolute().Left(0).Top(12).Bottom(12).Width(2).Radius(1).Background(p.selection)
 				}
-				ui.Box(c).Width(36).Children(func() { a.cover(c, g, coverHeight) })
+				ui.Box(c).Width(36).Children(func() { a.cover(c, g, coverHeight, false, "") })
 				ui.Text(c, g.Name).FontWeight(600).TextColor(p.heading).Grow(1).MinWidth(0).MaxLines(1)
 				if label := stateName(state); label != "" {
 					badge(c, label, stateColor(c, state))
@@ -629,33 +656,22 @@ func (a *app) tile(c *ui.Context, card shelfCard, coverHeight float32, density i
 			})
 			return
 		}
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			poster := ui.Box(c).FillWidth()
-			if !reducedMotion(c) {
-				var lift float32
-				if tile.Pressed() {
-					lift = 1
-				} else if hovered {
-					lift = -2
-				}
-				poster.Translate(0, poster.AnimateTo("lift", lift, quickSpring))
+		poster := ui.Box(c).FillWidth()
+		if !reducedMotion(c) {
+			var lift float32
+			if tile.Pressed() {
+				lift = 1
+			} else if hovered {
+				lift = -2
 			}
-			poster.Children(func() { a.cover(c, g, coverHeight) })
-			mark := ui.Box(c).Width(20).Height(2).Radius(1)
-			if selected {
-				mark.Background(p.selection)
+			poster.Translate(0, poster.AnimateTo("lift", lift, quickSpring))
+		}
+		poster.Children(func() {
+			a.cover(c, g, coverHeight, selected, g.Name)
+			if label := stateName(state); label != "" {
+				ui.Text(c, label).Absolute().Top(6).Right(6).Padding(3, 5).Radius(5).Background(p.panel).
+					FontSize(11).FontWeight(600).TextColor(stateColor(c, state)).NoWrap().PassThrough()
 			}
-			size, lines := float32(14), 2
-			if density == densityCompact {
-				size, lines = 12, 1
-			}
-			ui.Column(c).FillWidth().MinHeight(size * 1.3 * float32(lines)).Gap(2).Children(func() {
-				ui.Text(c, g.Name).FontSize(size).FontWeight(600).TextColor(p.heading).FillWidth().
-					LineHeight(1.3).MaxLines(lines).Tooltip(g.Name)
-				if label := stateName(state); label != "" {
-					small(c, label).TextColor(stateColor(c, state)).MaxLines(1)
-				}
-			})
 		})
 	})
 }
@@ -663,10 +679,13 @@ func (a *app) tile(c *ui.Context, card shelfCard, coverHeight float32, density i
 func (a *app) work(c *ui.Context, g *game, width float32) {
 	p := skin(c)
 	ui.Scroll(c.Key("current-work")).Width(width).Shrink(0).MinHeight(0).Children(func() {
-		body := ui.Column(c.Key(g.ID)).FillWidth().Padding(shelfInset, 0, 6, 0).Gap(16).
+		body := ui.Column(c.Key(g.ID)).FillWidth().Padding(12).Gap(16).
+			Radius(panelRadius).
 			Transition(ui.ElementTransition{Duration: 100 * time.Millisecond, Enter: &ui.Motion{}})
 		if a.appearance.active() {
-			body.Padding(12).Radius(panelRadius).Background(p.panel.Alpha(.94))
+			body.Background(p.panel.Alpha(.82)).Border(1, p.line.Alpha(.7))
+		} else {
+			body.Gradient(p.title, p.panel, 145)
 		}
 		body.Children(func() {
 			session := a.session(g.ID)
@@ -686,7 +705,7 @@ func (a *app) work(c *ui.Context, g *game, width float32) {
 				}
 				small(c, a.pictureSummary(g)).MaxLines(1)
 			})
-			a.workActions(c, g, session)
+			a.workActions(c, g, session, width)
 			if session.Error != "" {
 				small(c, session.Error).TextColor(p.failure).FillWidth().MaxLines(2).Tooltip(session.Error)
 			}
@@ -714,34 +733,49 @@ func (a *app) pictureSummary(g *game) string {
 	return "画质增强"
 }
 
-func (a *app) workActions(c *ui.Context, g *game, session session) {
+func (a *app) workActions(c *ui.Context, g *game, session session, width float32) {
 	disabled := !a.connected || a.busy
-	if a.active(g.ID) && !session.canResume() {
-		ui.Text(c, stateName(session.State)).FontSize(13).FontWeight(600).TextColor(stateColor(c, session.State))
-	} else {
-		label, code := "开始游戏", iPlay
-		if session.canResume() {
-			label = "在电脑上继续"
-		} else if session.State == "failed" || session.State == "interrupted" {
-			label, code = "重新启动", iRefresh
-		}
-		start := actionButton(c.Key("play"), code, label, true).Height(40).MinWidth(120).
-			AlignSelf(ui.Start).Disabled(disabled)
-		if sparkleClick(c, start) {
-			a.launch(g.ID)
-		}
-	}
+	active, resume := a.active(g.ID), session.canResume()
+	state := session.State
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-		picture := quietButton(c, ui.Button(c.Key("picture"), "画质设置")).Height(34).Padding(0, 5).FontSize(12)
-		if pressButton(c, picture).Disabled(disabled).Clicked() {
-			a.openEditor(editQuality)
+		if active && !resume {
+			ui.Text(c, stateName(state)).FontSize(13).FontWeight(600).TextColor(stateColor(c, state)).NoWrap()
+		} else {
+			label, code := "开始游戏", iPlay
+			if resume {
+				label = "在电脑上继续"
+			} else if state == "failed" || state == "interrupted" {
+				label, code = "重新启动", iRefresh
+			}
+			var start ui.Element
+			if width < 245 || (resume && width < 305) {
+				start = primaryIconButton(c.Key("play"), code, label).Width(40)
+			} else {
+				start = actionButton(c.Key("play"), code, label, true)
+			}
+			if sparkleClick(c, start.Height(36).Disabled(disabled)) {
+				a.launch(g.ID)
+			}
 		}
-		settings := quietButton(c, ui.Button(c.Key("settings"), "游戏设置")).Height(34).Padding(0, 5).FontSize(12)
-		if pressButton(c, settings).Tooltip("Ctrl E").Disabled(disabled).Clicked() {
+		if active && state != "stopping" {
+			label := "停止游戏"
+			if state == "starting" {
+				label = "取消启动"
+			}
+			if iconButton(c.Key("stop"), iStop, label).Size(30, 36).Disabled(disabled).Clicked() {
+				a.send(object{"op": "stop", "id": g.ID})
+			}
+		}
+		if iconButton(c.Key("settings"), iGear, "游戏设置").Size(30, 36).
+			Tooltip("游戏设置 · Ctrl+E").Disabled(disabled).Clicked() {
 			a.openEditor(editGame)
 		}
-		iconButton(c.Key("more"), iMore, "更多操作").Size(32, 34).
-			PopoverMenuButton(func(m *ui.Menu) { a.gameMenu(c, m, g) }, ui.PopoverMenuButtonOptions{Panel: menuPanel(c)})
+		if iconButton(c.Key("folder"), iFolder, "打开游戏目录").Size(30, 36).Disabled(g.Executable == "").Clicked() {
+			a.openGameDirectory(c, g.Executable)
+		}
+		if state != "" && iconButton(c.Key("log"), iLog, "启动日志").Size(30, 36).Disabled(disabled).Clicked() {
+			a.send(object{"op": "log", "id": g.ID, "lines": 150})
+		}
 	})
 }
 
@@ -770,30 +804,44 @@ func (a *app) gameMenu(c *ui.Context, m *ui.Menu, g *game) {
 		}
 	}
 	m.Separator()
-	if m.Item("画质").Disabled(disabled).Chosen() {
-		a.selected = g.ID
-		a.openEditor(editQuality)
-	}
 	if m.Item("游戏设置").Disabled(disabled).Chosen() {
 		a.selected = g.ID
 		a.openEditor(editGame)
 	}
 	if m.Item("打开游戏目录").Disabled(g.Executable == "").Chosen() {
-		path := url.URL{Scheme: "file", Path: filepath.Dir(g.Executable)}
-		c.OpenURLThen(path.String(), func(err error) {
-			if err != nil {
-				a.err = err.Error()
-			}
-		})
+		a.openGameDirectory(c, g.Executable)
 	}
 	if state != "" && m.Item("启动日志").Disabled(disabled).Chosen() {
 		a.send(object{"op": "log", "id": g.ID, "lines": 150})
 	}
 }
 
-func (a *app) cover(c *ui.Context, g *game, height float32) {
+func (a *app) openGameDirectory(c *ui.Context, executable string) {
+	path := url.URL{Scheme: "file", Path: filepath.Dir(executable)}
+	uri := path.String()
+	a.err = ""
+	c.OpenURLThen(uri, func(err error) {
+		if err == nil {
+			return
+		}
+		go func() {
+			fallback := exec.Command("gdbus", "call", "--session", "--timeout", "3",
+				"--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1",
+				"--method", "org.freedesktop.FileManager1.ShowFolders", "["+strconv.Quote(uri)+"]", "")
+			if fallback.Run() != nil {
+				a.win.Update(func() { a.err = fmt.Sprintf("无法打开游戏目录：%v", err) })
+			}
+		}()
+	})
+}
+
+func (a *app) cover(c *ui.Context, g *game, height float32, selected bool, fallbackTitle string) {
 	p := skin(c)
-	box := ui.Box(c).FillWidth().Height(height).Radius(min(controlRadius, height*.13)).Border(1, p.line).Clip().Center()
+	box := ui.Box(c).FillWidth().Height(height).Radius(min(controlRadius, height*.13)).Clip().Center()
+	box.Border(1, p.line)
+	if selected {
+		box.Border(2, p.selection)
+	}
 	if src := a.art(g); src != nil {
 		box.Background(p.canvas).Children(func() {
 			ui.Image(c, src).Fill().Fit(ui.Contain)
@@ -801,17 +849,19 @@ func (a *app) cover(c *ui.Context, g *game, height float32) {
 		return
 	}
 	box.Gradient(p.raised, p.sky, 135).Children(func() {
-		glyph(c, iImage).FontSize(min(23, height*.44)).TextColor(p.accent)
+		if fallbackTitle == "" {
+			glyph(c, iImage).FontSize(min(23, height*.44)).TextColor(p.accent)
+			return
+		}
+		ui.Text(c, fallbackTitle).FillWidth().Padding(0, 8).TextAlign(ui.Center).FontSize(min(24, height/8)).
+			FontWeight(550).TextColor(p.heading).LineHeight(1.25).MaxLines(3)
 	})
 }
 
 func field(c *ui.Context, key, label, hint string, value *string) {
 	ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 		small(c, label)
-		input := ui.TextInput(c.Key(key), value).Label(label).FillWidth().Height(40).Placeholder(hint)
-		if key == "name" && hint == "" {
-			input.AutoFocus()
-		}
+		ui.TextInput(c.Key(key), value).Label(label).FillWidth().Height(40).Placeholder(hint)
 	})
 }
 
@@ -832,123 +882,124 @@ func disclosure(c *ui.Context, label string, open *bool) bool {
 }
 
 func (a *app) settingsView(c *ui.Context, width float32) {
-	p := skin(c)
-	ui.Column(c).FillWidth().MaxWidth(1060).Grow(1).MinHeight(0).AlignSelf(ui.Center).Gap(14).Children(func() {
-		header := ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Padding(4, 2)
-		if a.appearance.active() {
-			header.Background(p.panel.Alpha(.94)).Radius(panelRadius).Padding(8, 12)
+	wide := width >= 900
+	width = min(width, 1060)
+	if !wide {
+		width = min(width, 720)
+	}
+	ui.Scroll(c.Key("settings-scroll")).FillWidth().MaxWidth(width).Grow(1).MinHeight(0).AlignSelf(ui.Center).Children(func() {
+		layout := ui.Column
+		if wide {
+			layout = ui.Row
 		}
-		header.Children(func() {
-			ui.Text(c, "全局设置").FontSize(27).FontWeight(700).TextColor(p.heading).Grow(1)
-			if ui.Segmented(c.Key("settings-tab"), &a.settingsTab, "游戏启动", "界面外观", "局域网连接").
-				Label("设置类别").Width(264).Changed() && a.settingsTab == 2 {
-				if a.polling {
-					a.refreshAgain = true
-				} else {
-					a.refresh()
-				}
+		layout(c).FillWidth().AlignItems(ui.Start).Padding(1, 8, 8, 1).Gap(14).Children(func() {
+			game := ui.Column(c.Key("game-settings"))
+			other := ui.Column(c.Key("other-settings")).Gap(14)
+			if wide {
+				game.Grow(1).MinWidth(0)
+				other.Width(width * .38).Shrink(0)
+			} else {
+				game.FillWidth()
+				other.FillWidth()
 			}
-		})
-		ui.Scroll(c.Key(a.settingsTab)).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(2, 8, 8, 2).Gap(14).Children(func() {
-				if a.settingsTab == 1 {
-					a.appearance.view(c.Key("appearance"), a.win)
-					return
-				}
-				if a.settingsTab == 2 {
-					a.lanView(c.Key("lan"))
-					return
-				}
-				if a.defaults == nil {
-					if a.polling && a.connectionError == "" {
-						small(c, "读取中…")
-					}
-					return
-				}
-				if width < 940 {
-					a.runtimeSettings(c.Key("runtime-group"))
-					a.pictureSettings(c.Key("picture-group"))
-					a.advancedSettings(c.Key("advanced-group"))
-					return
-				}
-				ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(14).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						a.pictureSettings(c.Key("picture-group"))
-					})
-					ui.Column(c).Width(322).Shrink(0).Gap(14).Children(func() {
-						a.runtimeSettings(c.Key("runtime-group"))
-						a.advancedSettings(c.Key("advanced-group"))
-					})
-				})
+			game.Children(func() { a.gameSettings(c.Key("game")) })
+			other.Children(func() {
+				a.appearance.view(c.Key("appearance"), a.win)
+				a.lanView(c.Key("lan"))
 			})
 		})
-		if a.settingsTab == 0 && a.defaults != nil {
-			a.settingsActions(c.Key("actions"))
+	})
+}
+
+func (a *app) gameSettings(c *ui.Context) {
+	settingsGroup(c).Children(func() {
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			settingsHeading(c, iGame, "游戏默认设置")
+		})
+		rule(c)
+		if a.defaults == nil {
+			if a.connectionError == "" {
+				small(c, "正在读取游戏设置…")
+			} else {
+				small(c, "暂时无法读取游戏设置")
+			}
+			return
 		}
+		a.runtimeSettings(c.Key("runtime"))
+		rule(c)
+		a.pictureSettings(c.Key("picture"))
+		rule(c)
+		a.settingsActions(c.Key("actions"))
 	})
 }
 
 func (a *app) lanView(c *ui.Context) {
 	p := skin(c)
-	if a.lanError != "" {
-		small(c, a.lanError).TextColor(p.failure)
-		return
-	}
-	if a.lan == nil {
-		if a.connected {
-			small(c, "读取中…")
-		}
-		return
-	}
 	lan := a.lan
-	enabled := lan.Enabled
 	disabled := !a.connected || a.busy
-	settingsGroup(c).MaxWidth(720).Children(func() {
+	settingsGroup(c).Children(func() {
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			settingsHeading(c, iNetwork, "允许局域网连接")
-			if ui.Switch(c.Key("enabled"), &enabled).Label("允许局域网连接").Disabled(disabled).Changed() {
-				if enabled && !lan.HasPassword {
-					a.openLanPassword(true)
-				} else {
-					a.send(object{"op": "set_lan", "enabled": enabled})
+			settingsHeading(c, iNetwork, "局域网连接")
+			if lan != nil && a.lanError == "" {
+				enabled := lan.Enabled
+				if ui.Switch(c.Key("enabled"), &enabled).Label("允许局域网连接").Disabled(disabled).Changed() {
+					if enabled && !lan.HasPassword {
+						a.openLanPassword(true)
+					} else {
+						a.send(object{"op": "set_lan", "enabled": enabled})
+					}
 				}
 			}
 		})
+		rule(c)
+		if a.lanError != "" {
+			small(c, a.lanError).TextColor(p.failure).FillWidth()
+			return
+		}
+		if lan == nil {
+			if a.connectionError == "" {
+				small(c, "正在读取连接设置…")
+			} else {
+				small(c, "暂时无法读取连接设置")
+			}
+			return
+		}
 		if lan.Error != "" {
 			small(c, lan.Error).TextColor(p.failure)
 		}
-		if lan.Name != "" {
-			rule(c)
+		if lan.Enabled && a.connected {
+			if lan.Name != "" {
+				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "设备名称").NoWrap()
+					ui.Text(c, lan.Name).FontWeight(600).TextColor(p.heading).Grow(1).MinWidth(0).
+						MaxLines(1).TextAlign(ui.End).Tooltip(lan.Name)
+				})
+			}
 			ui.Row(c).FillWidth().MinHeight(36).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "设备名称").Grow(1)
-				ui.Text(c, lan.Name).FontWeight(600).TextColor(p.heading).MaxWidth(400)
+				ui.Text(c, "连接地址").Grow(1)
+				if lan.Address == "" {
+					small(c, "暂时没有可用地址")
+					return
+				}
+				code := iCopy
+				if time.Since(a.lanCopied) < 3*time.Second {
+					code = iCheck
+				}
+				if actionButton(c.Key("address"), code, lan.Address, false).Height(36).
+					Label("复制连接地址 " + lan.Address).Tooltip("复制连接地址").Clicked() {
+					mygo.Clipboard.WriteText(lan.Address)
+					a.lanCopied = time.Now()
+				}
 			})
 		}
-		rule(c)
-		ui.Row(c).FillWidth().MinHeight(36).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "连接地址").Grow(1)
-			if lan.Address == "" || !a.connected {
-				small(c, "开启后显示")
-				return
-			}
-			code := iCopy
-			if time.Since(a.lanCopied) < 3*time.Second {
-				code = iCheck
-			}
-			if actionButton(c.Key("address"), code, lan.Address, false).Height(36).
-				Label("复制连接地址 " + lan.Address).Tooltip("复制连接地址").Clicked() {
-				mygo.Clipboard.WriteText(lan.Address)
-				a.lanCopied = time.Now()
-			}
-		})
-		rule(c)
 		ui.Row(c).FillWidth().MinHeight(36).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "连接密码").Grow(1)
-			label := "设置密码"
+			label := "设置"
 			if lan.HasPassword {
-				label = "修改密码"
+				label = "修改"
 			}
-			if pressButton(c, ui.Button(c.Key("password"), label)).Height(36).Disabled(disabled).Clicked() {
+			if pressButton(c, ui.Button(c.Key("password"), label)).Label(label + "连接密码").
+				Height(36).Disabled(disabled).Clicked() {
 				a.openLanPassword(lan.Enabled)
 			}
 		})
@@ -969,7 +1020,11 @@ func (a *app) lanPasswordView(c *ui.Context) {
 	}
 	wasOpen := a.lanPasswordOpen
 	dialog(c, &a.lanPasswordOpen, func() {
-		ui.Text(c, "设置连接密码").FontSize(21).FontWeight(600).TextColor(p.heading)
+		title := "设置连接密码"
+		if a.lan != nil && a.lan.HasPassword {
+			title = "修改连接密码"
+		}
+		ui.Text(c, title).FontSize(21).FontWeight(600).TextColor(p.heading)
 		input := ui.TextInput(c.Key("password"), &a.lanPassword).Label("连接密码").
 			Placeholder("6–64 个字符").Password().AutoFocus().FillWidth().Height(40).Disabled(a.busy)
 		if a.err != "" {
@@ -980,7 +1035,7 @@ func (a *app) lanPasswordView(c *ui.Context) {
 			if pressButton(c, ui.Button(c.Key("cancel"), "取消")).Height(36).Disabled(a.busy).Clicked() {
 				a.lanPasswordOpen = false
 			}
-			label := "保存密码"
+			label := "保存"
 			if a.lanEnable && a.lan != nil && !a.lan.Enabled {
 				label = "保存并开启"
 			}
@@ -1012,17 +1067,17 @@ func settingsHeading(c *ui.Context, code icon, title string) {
 }
 
 func (a *app) pictureSettings(c *ui.Context) {
+	p := skin(c)
 	d := &a.settingsDraft
 	enabled := d.Enabled == "true"
-	settingsGroup(c).Children(func() {
+	ui.Column(c).FillWidth().Gap(12).Children(func() {
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			settingsHeading(c, iSliders, "画质增强")
+			ui.Text(c, "画质增强").FontWeight(650).TextColor(p.heading).Grow(1)
 			if ui.Switch(c.Key("enhancement-enabled"), &enabled).Label("画质增强").Disabled(a.busy).Changed() {
 				d.Enabled = strconv.FormatBool(enabled)
 			}
 		})
-		rule(c)
-		ui.Column(c).FillWidth().Gap(14).Disabled(!enabled || a.busy).Children(func() {
+		ui.Column(c).FillWidth().Gap(10).Disabled(!enabled || a.busy).Children(func() {
 			a.pictureFields(c, d, nil)
 		})
 	})
@@ -1046,70 +1101,59 @@ func (a *app) runtimeSettings(c *ui.Context) {
 			problems = append(problems, "游戏启动需要 Proton。")
 		}
 	}
-	settingsGroup(c).Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			settingsHeading(c, iGame, "运行环境")
-			switch {
-			case a.checking:
-				small(c, "检查中…")
-			case a.connected && d != nil && len(problems) == 0:
-				small(c, "环境正常").TextColor(p.live)
-			case len(problems) != 0:
-				small(c, "需检查").TextColor(p.gold)
-			}
-			if iconButton(c.Key("check-now"), iRefresh, "重新检查 · F5").Size(30, 30).
-				Disabled(!a.connected || a.checking).Clicked() {
-				a.reload()
-			}
-		})
-		rule(c)
-		a.managedProton(c.Key("ge-proton"))
+	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		a.protonSettings(c.Key("proton"))
 		for _, problem := range problems {
 			ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
 				glyph(c, iWarning).FontSize(15).TextColor(p.gold)
 				small(c, problem).TextColor(p.gold).Grow(1).MinWidth(0)
 			})
 		}
+		ui.Collapsible(c.Key("advanced"), "环境变量", &a.settingsAdvanced, func() {
+			ui.TextArea(c.Key("environment"), &a.settingsDraft.Environment).Label("环境变量（JSON）").
+				FillWidth().Height(112).Placeholder(`{"LC_ALL":"ja_JP.UTF-8"}`).Disabled(a.busy)
+		}).FillWidth()
 	})
 }
 
-func (a *app) managedProton(c *ui.Context) {
+func (a *app) protonSettings(c *ui.Context) {
 	p := skin(c)
-	var installed proton
-	for _, runtime := range a.runtimes {
-		if strings.HasPrefix(runtime.Name, "GE-Proton") {
-			installed = runtime
-			break
-		}
-	}
-	label, status := "检查更新", "已安装 · "+installed.Name
-	install := installed.Path == ""
-	if install {
-		label, status = "安装 GE-Proton", "尚未安装"
-	}
+	install := !slices.ContainsFunc(a.runtimes, func(runtime proton) bool {
+		return strings.HasPrefix(runtime.Name, "GE-Proton")
+	})
+	label, status := "安装 GE-Proton", ""
 	if a.geLatest != nil {
-		if *a.geLatest == "" && installed.Path != "" {
-			status = "已是最新版 · " + installed.Name
-		} else if *a.geLatest != "" {
-			label, status, install = "安装新版", "可用版本 · "+*a.geLatest, true
+		if *a.geLatest != "" {
+			label, status, install = "更新 GE-Proton", "可用版本 · "+*a.geLatest, true
+		} else if !install {
+			status = "没有可用更新"
 		}
 	}
 	d := a.diagnostics
 	available := d != nil && d.GeTools
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		ui.Text(c, "GE-Proton").FontWeight(600).TextColor(p.heading)
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(6).Disabled(a.busy).Children(func() {
+				a.protonField(c.Key("global-proton"), &a.settingsDraft, nil, false)
+			})
+			key := c.Key("action")
+			var button ui.Element
+			switch {
+			case a.geAction != "":
+				button = iconButton(key, iLoading, a.geAction)
+			case install:
+				button = actionButton(key, iAdd, label, false).Height(40)
+			default:
+				button = iconButton(key, iRefresh, "检查 GE-Proton 更新")
+			}
+			if button.Disabled(!a.connected || !available || a.geAction != "").Clicked() {
+				a.manageProton(install)
+			}
+		})
 		if a.geAction != "" {
-			status = a.geAction
-		}
-		small(c, status)
-		if a.geAction == "" && d != nil {
-			defaultPath := a.defaults.Proton
-			if defaultPath == "" {
-				defaultPath = d.AutomaticProton
-			}
-			if defaultPath != "" && (defaultPath != installed.Path || a.geLatest != nil && *a.geLatest != "") {
-				small(c, "默认使用 · "+filepath.Base(defaultPath))
-			}
+			small(c, a.geAction)
+		} else if a.geError == "" && status != "" {
+			small(c, status)
 		}
 		if d != nil && !available {
 			small(c, "下载和安装需要 curl 与 tar。").TextColor(p.gold)
@@ -1117,53 +1161,28 @@ func (a *app) managedProton(c *ui.Context) {
 		if a.geError != "" {
 			small(c, a.geError).TextColor(p.failure)
 		}
-		code := iRefresh
-		if install {
-			code = iAdd
-		}
-		if actionButton(c.Key("action"), code, label, install).Height(36).AlignSelf(ui.Start).
-			Disabled(!a.connected || !available || a.geAction != "").Clicked() {
-			a.manageProton(install)
-		}
-	})
-}
-
-func (a *app) advancedSettings(c *ui.Context) {
-	settingsGroup(c).Children(func() {
-		ui.Collapsible(c.Key("advanced"), "高级选项", &a.settingsAdvanced, func() {
-			ui.Column(c).FillWidth().Gap(6).Padding(8, 0, 0, 0).Children(func() {
-				a.protonField(c.Key("runtime"), &a.settingsDraft, nil, false)
-				small(c, "环境变量（JSON）")
-				ui.TextArea(c.Key("environment"), &a.settingsDraft.Environment).Label("环境变量（JSON）").
-					FillWidth().Height(112).Placeholder(`{"LC_ALL":"ja_JP.UTF-8"}`).Disabled(a.busy)
-			})
-		}).FillWidth()
 	})
 }
 
 func (a *app) settingsActions(c *ui.Context) {
 	p := skin(c)
 	dirty := a.settingsDraft != form(*a.defaults)
-	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Padding(8, 12).
-		Background(p.panel.Alpha(.94)).Border(1, p.line).Radius(panelRadius).Children(func() {
-		if dirty {
-			small(c, "未保存").TextColor(p.gold)
-		} else if time.Since(a.settingsSaved) < 5*time.Second {
-			glyph(c, iCheck).FontSize(16).TextColor(p.live)
-			small(c, "已保存").TextColor(p.live).Tooltip("下次启动游戏时生效")
+	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+		switch {
+		case a.settingsSaving:
+			small(c, "正在保存…")
+		case !dirty && time.Since(a.settingsSaved) < 5*time.Second:
+			small(c, "已保存，下次启动游戏时生效").TextColor(p.live)
 		}
 		ui.Spacer(c)
-		if dirty && pressButton(c, ui.Button(c.Key("discard"), "放弃修改")).Height(36).Disabled(a.busy).Clicked() {
+		if dirty && quietButton(c, pressButton(c, ui.Button(c.Key("discard"), "放弃修改"))).
+			Height(36).Disabled(a.busy).Clicked() {
 			a.settingsDraft = form(*a.defaults)
 			a.settingsCustomOutput = false
 			a.err = ""
 		}
-		label := "保存"
-		if a.busy {
-			label = "正在保存…"
-		}
-		save := actionButton(c.Key("save-settings"), iCheck, label, true).Height(36).
-			Tooltip("Ctrl Enter").Disabled(!dirty || !a.connected || a.busy)
+		save := pressButton(c, primaryButton(c.Key("save-settings"), "保存")).Height(36).
+			Padding(0, 18).Tooltip("Ctrl Enter").Disabled(!dirty || !a.connected || a.busy)
 		if sparkleClick(c, save) {
 			a.saveSettings()
 		}
@@ -1180,7 +1199,9 @@ func (a *app) protonField(c *ui.Context, d *launchDraft, defaults *launchDraft, 
 		if defaults.Proton != "" {
 			inherited = filepath.Base(defaults.Proton)
 		}
-		label = "使用全局 · " + inherited
+		label = "全局 · " + inherited
+	} else if a.diagnostics != nil && a.diagnostics.AutomaticProton != "" {
+		label = "自动 · " + filepath.Base(a.diagnostics.AutomaticProton)
 	}
 	const custom = "自定义路径…"
 	options := []string{label}
@@ -1203,7 +1224,6 @@ func (a *app) protonField(c *ui.Context, d *launchDraft, defaults *launchDraft, 
 		}
 	}
 	options = append(options, custom)
-	small(c, "Proton 兼容层")
 	if ui.Select(c.Key("runtime"), &selected, options).Label("Proton 兼容层").FillWidth().Height(40).Changed() {
 		d.CustomProton = selected == custom
 		if selected == label {
@@ -1220,7 +1240,7 @@ func (a *app) protonField(c *ui.Context, d *launchDraft, defaults *launchDraft, 
 func settingSelect(c *ui.Context, key, label string, value *string, values, labels []string, inherited string) {
 	if inherited != "" {
 		values = append([]string{""}, values...)
-		labels = append([]string{"使用全局 · " + inherited}, labels...)
+		labels = append([]string{"全局 · " + inherited}, labels...)
 	}
 	selected := labels[0]
 	if i := slices.Index(values, *value); i >= 0 {
@@ -1234,12 +1254,6 @@ func settingSelect(c *ui.Context, key, label string, value *string, values, labe
 			}
 		}
 	})
-}
-
-func (a *app) launchFields(c *ui.Context, d, defaults *launchDraft, shared bool) {
-	a.protonField(c, d, defaults, shared)
-	rule(c)
-	a.pictureFields(c, d, defaults)
 }
 
 func (a *app) pictureFields(c *ui.Context, d, defaults *launchDraft) {
@@ -1263,7 +1277,10 @@ func (a *app) pictureFields(c *ui.Context, d, defaults *launchDraft) {
 	}
 	if defaults != nil {
 		enabled := []string{"开启", "关闭"}
-		settingSelect(c, "enabled", "画质增强", &d.Enabled, boolean, enabled, inherited(base.Enabled, boolean, enabled))
+		ui.Row(c).FillWidth().Gap(12).Children(func() {
+			settingSelect(c, "enabled", "画质增强", &d.Enabled, boolean, enabled, inherited(base.Enabled, boolean, enabled))
+			field(c, "fps", "帧率", hint(base.FPS), &d.FPS)
+		})
 	}
 	ui.Row(c).FillWidth().Gap(12).Children(func() {
 		settingSelect(c, "filter", "增强算法", &d.Filter, filters, filterNames, inherited(base.Filter, filters, filterNames))
@@ -1274,13 +1291,8 @@ func (a *app) pictureFields(c *ui.Context, d, defaults *launchDraft) {
 		a.outputField(c, d, defaults)
 	})
 	if defaults != nil {
-		ui.Row(c).FillWidth().Gap(12).Children(func() {
-			field(c, "fps", "帧率", hint(base.FPS), &d.FPS)
-			ui.Spacer(c)
-		})
 		return
 	}
-	rule(c)
 	ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 		small(c, "帧率").NoWrap()
 		fps, _ := strconv.Atoi(d.FPS)
@@ -1323,10 +1335,10 @@ func (a *app) directoryField(c *ui.Context) {
 	})
 }
 
-func (a *app) entryField(c *ui.Context) {
+func (a *app) entryField(c *ui.Context) ui.Element {
 	e := &a.draft
 	disabled := a.busy || e.Pending
-	ui.Row(c).FillWidth().AlignItems(ui.End).Gap(8).Children(func() {
+	return ui.Row(c).FillWidth().AlignItems(ui.End).Gap(8).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 			small(c, "启动文件")
 			if e.Scan != nil && len(e.Scan.Candidates) > 1 {
@@ -1369,10 +1381,7 @@ func (a *app) editorView(c *ui.Context, height float32) {
 	}
 	h := float32(430)
 	if edit {
-		h = 480
-	}
-	if d.LaunchTab || d.CoverCandidates != nil {
-		h = min(height-48, 728)
+		h = min(height-48, 624)
 	}
 	dialog(c, &a.editOpen, func() {
 		if c.Shortcut(ui.Ctrl, ui.KeyEnter) && canSave() && !a.confirmOpen {
@@ -1388,54 +1397,36 @@ func (a *app) editorView(c *ui.Context, height float32) {
 				a.editOpen = false
 			}
 		})
-		if edit {
-			ui.Row(c).FillWidth().Gap(6).Children(func() {
-				for i, label := range []string{"基本信息", "启动与画面"} {
-					selected := d.LaunchTab == (i == 1)
-					button := pressButton(c, ui.Button(c.Key(label), label)).Height(36).AccessSelected(selected)
-					if selected {
-						button.Background(p.accent.Alpha(.14)).TextColor(p.accent)
-					}
-					if button.Clicked() {
-						d.LaunchTab = i == 1
-					}
-				}
-			})
-		}
-		ui.Scroll(c.Key(d.LaunchTab)).Grow(1).MinHeight(0).FillWidth().Children(func() {
+		ui.Scroll(c.Key("editor-content")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Padding(2, 10, 4, 2).Gap(12).Children(func() {
-				if edit && d.LaunchTab {
-					if d.Launch != (launchDraft{}) {
-						if pressButton(c, ui.Button(c.Key("reset-launch"), "恢复全局设置")).
-							Height(36).AlignSelf(ui.End).Disabled(a.busy).Clicked() {
-							d.Launch = launchDraft{}
-							d.CustomOutput = false
-							d.Error = ""
-							a.err = ""
-						}
+				if !edit {
+					a.directoryField(c)
+					a.entryField(c)
+					field(c, "name", "游戏名称（可选）", "默认使用文件夹名称", &d.Name)
+					return
+				}
+				base := form(*a.defaults)
+				a.pictureFields(c.Key("game-picture"), &d.Launch, &base)
+				rule(c)
+				field(c, "name", "游戏名称", "", &d.Name)
+				a.coverField(c)
+				wasOpen := d.LaunchOpen
+				if disclosure(c.Key("launch-options"), "启动选项", &d.LaunchOpen) {
+					entry := a.entryField(c.Key("launch-executable"))
+					if !wasOpen {
+						entry.ScrollIntoView()
 					}
 					settingSelect(c, "prefix", "兼容环境", &d.Prefix,
 						[]string{"shared", "independent"}, []string{"共享环境", "独立环境"}, "")
 					if g := a.current(); g != nil && g.ID == d.ID && d.Prefix != g.Prefix {
 						small(c, "存档保留在原环境").TextColor(p.gold)
 					}
-					base := form(*a.defaults)
-					a.launchFields(c, &d.Launch, &base, d.Prefix == "shared")
-					if disclosure(c.Key("expert"), "高级选项", &d.Expert) {
-						field(c, "arguments", "启动参数（JSON 数组）", "", &d.Arguments)
-						field(c, "environment", "环境变量（JSON）", "留空使用全局，填写 {} 清空", &d.Launch.Environment)
-					}
-					return
-				}
-				if !edit {
-					a.directoryField(c)
-				}
-				a.entryField(c)
-				if edit {
-					field(c, "name", "游戏名称", "", &a.draft.Name)
-					a.coverField(c)
-				} else {
-					field(c, "name", "游戏名称（可选）", "默认使用文件夹名称", &a.draft.Name)
+					ui.Column(c).FillWidth().Gap(6).Children(func() {
+						small(c, "Proton")
+						a.protonField(c.Key("game-proton"), &d.Launch, &base, d.Prefix == "shared")
+					})
+					field(c, "arguments", "启动参数（JSON 数组）", "", &d.Arguments)
+					field(c, "environment", "环境变量（JSON）", "留空使用全局，填写 {} 清空", &d.Launch.Environment)
 				}
 			})
 		})
@@ -1462,9 +1453,18 @@ func (a *app) editorView(c *ui.Context, height float32) {
 				}
 			}
 			ui.Spacer(c)
+			if edit && d.Launch != (launchDraft{}) {
+				reset := quietButton(c, pressButton(c, ui.Button(c.Key("reset-launch"), "恢复默认"))).Height(40).
+					Tooltip("使用全局画质、Proton 和环境变量").Disabled(a.busy)
+				if reset.Clicked() {
+					d.Launch = launchDraft{}
+					d.CustomOutput = false
+					d.Error, a.err = "", ""
+				}
+			}
 			label := "添加到游戏库"
 			if edit {
-				label = "保存设置"
+				label = "保存"
 			}
 			if a.busy && !a.confirmOpen {
 				label = "正在保存…"
@@ -1484,18 +1484,29 @@ func (a *app) coverField(c *ui.Context) {
 	title := strings.TrimSpace(e.Name)
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		small(c, "封面")
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			var src ui.ImageSource
+			pickLabel := "选择图片"
 			if e.Cover != "" {
-				if src := a.art(&game{Cover: &e.Cover}); src != nil {
-					ui.Image(c, src).Size(56, 40).Fit(ui.Contain).Radius(8)
+				src = a.art(&game{Cover: &e.Cover})
+				pickLabel = "更换图片"
+				if src == nil {
+					pickLabel = "封面无法加载 · 更换图片"
 				}
 			}
-			if ui.TextInput(c.Key("cover"), &e.Cover).Label("封面").
-				Placeholder("选择图片，或清空以移除封面").
-				Height(40).Grow(1).MinWidth(0).Disabled(disabled).Changed() {
-				e.CoverEdited = true
-			}
-			if iconButton(c, iFolder, "选择封面文件").Disabled(disabled).Clicked() {
+			pick := pressButton(c, ui.Button(c.Key("pick-cover"), "")).Grow(1).MinWidth(0).Height(40).
+				Padding(0, 10).Gap(8).Justify(ui.Start).Label(pickLabel).FocusRing(true).Disabled(disabled)
+			pick.Children(func() {
+				ui.Box(c).Size(24, 32).Radius(4).Clip().Center().AccessHidden(true).Children(func() {
+					if src != nil {
+						ui.Image(c, src).Fill().Fit(ui.Contain)
+					} else {
+						glyph(c, iImage).TextColor(p.muted)
+					}
+				})
+				ui.Text(c, pickLabel).MaxLines(1)
+			})
+			if pick.Clicked() {
 				a.pick("cover")
 			}
 			code, label := iSearch, "查找封面"
@@ -1504,6 +1515,9 @@ func (a *app) coverField(c *ui.Context) {
 			}
 			if iconButton(c.Key("find-cover"), code, label).Disabled(disabled || title == "").Clicked() {
 				a.findCovers()
+			}
+			if e.Cover != "" && iconButton(c.Key("clear-cover"), iClose, "移除封面").Disabled(disabled).Clicked() {
+				e.Cover, e.CoverEdited = "", true
 			}
 		})
 		if e.CoverCandidates == nil || title != e.CoverSearch {
