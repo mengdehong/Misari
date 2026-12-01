@@ -4,8 +4,8 @@
 
 ## 开启连接
 
-1. 在 GalScaler 桌面端打开「全局设置」，进入「局域网连接」。
-2. 打开「允许局域网连接」。首次开启时设置 6–64 个字符的连接密码，点击「保存并开启」。
+1. 在 GalScaler 桌面端打开「全局设置」，打开「局域网连接」右侧的开关。
+2. 首次开启时设置 6–64 个字符的连接密码，点击「保存并开启」。
 3. 点击「连接地址」一栏中的网址即可复制。默认使用电脑的局域网 IPv4 地址和 `9771` 端口。
 
 用浏览器打开连接地址，或在 Android 客户端选择「手动连接」并输入地址，再输入电脑上设置的密码。电脑安装 Avahi 并提供 `avahi-publish-service` 时，Android 客户端也可以自动发现设备。Android 客户端支持记住密码，并可在「连接详情」里打开「启动时自动连接」。
@@ -20,7 +20,8 @@ HTTP 信令使用明文传输，请在可信的局域网内使用。关闭局域
 
 - 轻点选择或推进剧情，长按打开右键菜单。
 - 上下滑动滚动回看，横向滑动模拟鼠标拖拽。
-- 在游戏详情里可以调整增强算法和帧率，保存后在下次启动时生效。
+- Android 客户端点封面可打开游戏详情。可以收藏并置顶游戏，上滑查看游玩时间、上次游玩日期和已匹配的作品资料。
+- 在游戏详情里可以调整增强算法和帧率。修改后可单独「保存」，也可点「保存并开始」。正在运行的游戏会在下次启动时应用新设置。
 
 ## 指定监听地址
 
@@ -34,7 +35,7 @@ HTTP 信令使用明文传输，请在可信的局域网内使用。关闭局域
 
 ## 构建 Android 客户端
 
-客户端支持 Android 8.0（API 26）及以上。准备 Go、JDK、Android SDK 和 NDK 后，在 `tools/galscaler/mobile` 运行以下命令。APK 位于 `dist/android/`。
+客户端支持 Android 8.0 及以上。可直接下载 [GalScaler 发布页](https://github.com/mengdehong/Misari/releases) 上的 Android 安装包。从源码构建时，准备 Go、JDK、Android SDK 和 NDK，在 `tools/galscaler/mobile` 执行以下命令。安装包位于 `dist/android/`。
 
 ```sh
 go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build -platform android

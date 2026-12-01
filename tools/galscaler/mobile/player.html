@@ -143,11 +143,6 @@
     gap: .5rem;
   }
   .toolbar .tile { position: relative; width: 1.5625rem; height: 1.75rem; background: transparent; color: var(--ink); }
-  .toolbar .tile::after, .star-burst span {
-    width: .5rem; height: .5rem;
-    clip-path: polygon(50% 0, 63% 37%, 100% 50%, 63% 63%, 50% 100%, 37% 63%, 0 50%, 37% 37%);
-    background: var(--focus);
-  }
   .toolbar .tile::after {
     content: "";
     position: absolute;
@@ -155,25 +150,11 @@
     right: 0;
     width: .375rem;
     height: .375rem;
+    clip-path: polygon(50% 0, 63% 37%, 100% 50%, 63% 63%, 50% 100%, 37% 63%, 0 50%, 37% 37%);
+    background: var(--focus);
     animation: drift 6s ease-in-out infinite;
   }
   @keyframes drift { 50% { translate: 0 -3px; } }
-  .star-burst {
-    position: fixed;
-    z-index: 4;
-    pointer-events: none;
-    animation: star-fade 420ms ease-out both;
-  }
-  dialog .star-burst { position: absolute; }
-  .star-burst span {
-    position: absolute;
-    animation: star-travel 420ms ease-out both;
-  }
-  .star-burst span:nth-child(1) { --dx: 2px; --dy: -28px; width: .6875rem; height: .6875rem; }
-  .star-burst span:nth-child(2) { --dx: -19px; --dy: -14px; background: var(--accent); }
-  .star-burst span:nth-child(3) { --dx: 19px; --dy: -9px; width: .375rem; height: .375rem; }
-  @keyframes star-fade { 15% { opacity: 1; } to { opacity: 0; } }
-  @keyframes star-travel { from { scale: .5; } to { translate: var(--dx) var(--dy); scale: .8; } }
   .brand { flex: 1; font-size: 1rem; letter-spacing: -.025em; }
   #back-to-computers { margin-inline-start: -.75rem; }
   #back-to-computers:not([hidden]) + .tile { display: none; }
@@ -592,12 +573,13 @@
     color: var(--ink);
     box-shadow: none;
   }
+  .android-details #save-picture[hidden] + #game-play { grid-column: 1 / -1; }
   .android-details #game-stop { margin-top: .75rem; }
   .android-details .game-error { padding-inline: var(--detail-inset); font-size: .875rem; }
   .android-details #details-error { grid-column: 1 / -1; margin: 0; font-size: .8125rem; }
   .android-details #details-error:empty { display: none; }
-  #play-unavailable:not(:empty) { grid-column: 1 / -1; font-size: .75rem; }
-  #play-unavailable:empty { display: none; }
+  .android-details :is(#play-hint, #save-status) { grid-column: 1 / -1; font-size: .75rem; }
+  .android-details :is(#play-hint, #save-status):empty { display: none; }
   @media (min-width: 42rem) and (min-height: 30rem) {
     dialog { width: min(34rem, calc(100% - 2rem)); margin: auto; border-radius: var(--radius-sheet); }
   }
@@ -949,9 +931,9 @@
   <div class="picture-actions">
     <button id="game-stop" type="button" class="danger" hidden>结束游戏</button>
     <button id="save-picture" type="submit" form="picture-settings" class="primary" disabled>保存</button>
-    <button id="game-play" type="button" class="primary android-detail">开始游玩</button>
-    <small id="play-unavailable" class="muted android-detail"></small>
-    <span id="save-status" class="sr-only" role="status"></span>
+    <button id="game-play" type="button" class="primary android-detail">开始游戏</button>
+    <small id="play-hint" class="muted android-detail"></small>
+    <small id="save-status" class="muted android-detail" role="status"></small>
   </div>
 </dialog>
 <dialog id="takeover" aria-labelledby="takeover-title" aria-describedby="takeover-warning">
@@ -1013,35 +995,13 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-  let starBurst;
   function syncMotion() {
     const reduce = reducedMotion.matches || window.mygo?.preferences?.reduceMotion;
     document.documentElement.toggleAttribute('data-reduced-motion', Boolean(reduce));
-    if (reduce) starBurst?.remove();
   }
   syncMotion();
   reducedMotion.addEventListener('change', syncMotion);
   window.mygo?.on('mygo:preferences', syncMotion);
-  document.addEventListener('click', (event) => {
-    if (!(event.target instanceof Element)) return;
-    const button = event.target.closest('button:is(.primary, .stream, #favorite, #manual)');
-    if (!button || button.disabled || document.documentElement.hasAttribute('data-reduced-motion')) return;
-    const rect = button.getBoundingClientRect();
-    const panel = button.closest('dialog');
-    const x = event.detail ? event.clientX : rect.left + rect.width / 2;
-    const y = event.detail ? event.clientY : rect.top + rect.height / 2;
-    const burst = document.createElement('span');
-    burst.className = 'star-burst';
-    burst.setAttribute('aria-hidden', 'true');
-    const bounds = panel?.getBoundingClientRect();
-    burst.style.left = (panel ? x - bounds.left - panel.clientLeft + panel.scrollLeft : x) + 'px';
-    burst.style.top = (panel ? y - bounds.top - panel.clientTop + panel.scrollTop : y) + 'px';
-    for (let i = 0; i < 3; i++) burst.append(document.createElement('span'));
-    starBurst?.remove();
-    starBurst = burst;
-    burst.addEventListener('animationend', () => burst.remove(), { once: true });
-    (panel || document.body).append(burst);
-  }, true);
 
   const form = $('connect'), library = $('library'), list = $('games');
   const search = $('search'), searchToggle = $('search-toggle'), error = $('error'), connectError = $('connect-error');
@@ -1677,8 +1637,8 @@
 
   function showSaved(saved) {
     clearTimeout(savedTimer);
-    savePicture.textContent = saved ? '已保存' : '保存';
-    $('save-status').textContent = saved ? '设置已保存' : '';
+    const running = active(sessions.get(selectedGame)?.state);
+    $('save-status').textContent = saved ? (running ? '已保存，下次启动生效' : '已保存') : '';
     if (saved) savedTimer = setTimeout(() => showSaved(false), 1500);
   }
 
@@ -1716,10 +1676,23 @@
     return changed;
   }
 
-  function updatePictureFields() {
+  function updatePictureFields(session = sessions.get(selectedGame)) {
     const busy = pending.has(selectedGame);
+    const changed = Object.keys(pictureChanges()).length > 0;
     pictureFields.disabled = busy;
-    savePicture.disabled = busy || !Object.keys(pictureChanges()).length;
+    savePicture.disabled = busy || !changed;
+    if (mobile) {
+      const state = session?.state, running = active(state);
+      const unavailable = running && !session?.streaming;
+      savePicture.hidden = !changed;
+      gamePlay.textContent = gamePlay.hasAttribute('aria-busy') ? '正在连接…'
+        : state === 'stopping' ? '正在停止'
+        : running ? (changed ? '保存并继续' : '继续游戏')
+        : changed ? '保存并开始' : '开始游戏';
+      gamePlay.disabled = pending.size > 0 || state === 'stopping' || unavailable;
+      $('play-hint').textContent = unavailable && state !== 'stopping' ? '电脑上的会话未开启串流'
+        : running && changed ? '画质改动将在下次启动时生效' : '';
+    }
   }
 
   function renderDetails(game, session) {
@@ -1744,13 +1717,8 @@
     if (mobile) {
       renderDetailsCover(game);
       if (history.state.expanded) renderRecord(game);
-      const unavailable = active(state) && !session?.streaming;
-      gamePlay.textContent = gamePlay.hasAttribute('aria-busy') ? '正在连接…'
-        : state === 'stopping' ? '正在停止' : active(state) ? '继续游玩' : '开始游玩';
-      gamePlay.disabled = pending.size > 0 || state === 'stopping' || unavailable;
-      $('play-unavailable').textContent = unavailable && state !== 'stopping' ? '电脑上的会话未开启串流' : '';
     }
-    updatePictureFields();
+    updatePictureFields(session);
   }
 
   function render() {

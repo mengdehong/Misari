@@ -4,7 +4,9 @@ GalScaler 在 niri 等 Linux Wayland 桌面上管理和启动 Windows Galgame。
 
 ## 构建与启动
 
-- **运行游戏**需要 systemd 用户会话、`umu-run` 和已安装的 Proton 或 GE-Proton。桌面增强还需要 Wayland、Xwayland 和支持 EGL/GLES 的显卡驱动。通过 VNDB 查找封面需要 `curl`。
+在 [GitHub Releases](https://github.com/mengdehong/Misari/releases) 选择 GalScaler 的发布页，下载 Arch Linux 64 位安装包或 Android 安装包。电脑端安装后从应用菜单打开 GalScaler。
+
+- **运行游戏**需要 systemd 用户会话、`umu-run` 和已安装的 Proton 或 GE-Proton。桌面增强还需要 Wayland、Xwayland 和支持 EGL/GLES 的显卡驱动。通过 VNDB 查找封面和作品资料需要 `curl`。
 - **构建后端**需要 Rust 1.96+、C 编译器、`pkg-config`、`winegcc`、Clang 和 LLD，以及 libplacebo 7+、EGL/GLES、Wayland、libxkbcommon、FFmpeg（libavcodec、libavutil、libswscale）、libva、libdrm、Opus 和 libdatachannel 的开发文件。
 - **构建桌面或 Android 客户端**需要 Go 1.27.3+。
 
