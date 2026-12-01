@@ -34,7 +34,7 @@ Misari 是个人维护的 Linux 桌面项目，基于 niri：窗口横向排列�
 
 ![wallpaperd 的壁纸库、壁纸详情和播放控制](docs/screenshots/wallpaper-library.png)
 
-- **播放静态和动态壁纸**：支持图片、视频、GIF、着色器动画，以及 Wallpaper Engine 的场景、视频和网页壁纸。网页壁纸需要额外安装运行库，见 [安装说明](tools/wallpaperd/README.md#启用-web-壁纸可选)。
+- **播放静态和动态壁纸**：支持图片、视频、GIF、着色器动画，以及 Wallpaper Engine 的场景、视频和网页壁纸。Arch 安装包已包含网页壁纸所需的运行库。
 - **分别设置每块屏幕**：为不同屏幕选择壁纸，调整裁切、缩放、音量和帧率上限；切换时可使用过渡动画，重新连接屏幕后恢复已保存的设置。
 - **整理与自动换壁纸**：导入本地素材，发现已下载的 Steam 创意工坊壁纸，收藏喜欢的壁纸，并按列表顺序或随机轮播。
 - **自动暂停与静音**：锁屏、休眠或使用全屏窗口时暂停；其他应用发声时静音壁纸，结束后自动恢复。
@@ -55,11 +55,11 @@ Misari 是个人维护的 Linux 桌面项目，基于 niri：窗口横向排列�
 
 ## 开始使用
 
-Misari 安装包提供的命令仍叫 `niri`，安装时会与官方 `niri` 包冲突。如果已经使用 niri，安装前请留意这一点。
+Arch Linux 用户可在 [GitHub Releases](https://github.com/mengdehong/Misari/releases) 下载各组件的 64 位安装包。GalScaler 的发布页也提供 Android 安装包。Misari 安装包提供 `niri` 命令，与官方 `niri` 包冲突。
 
-1. 按 [niri 安装与配置说明](niri/docs/README.md) 准备桌面。个人配置放在 `~/.config/niri/config.kdl`；可从 [默认配置](niri/resources/default-config.kdl) 开始，再按需加入上面的功能示例。
-2. 如果需要动态壁纸，按 [wallpaperd 安装说明](tools/wallpaperd/README.md#快速上手) 安装并启动壁纸服务。
-3. 如果想运行 Windows Galgame，按 [GalScaler 构建与启动说明](tools/galscaler/README.md#构建与启动) 准备运行环境并打开游戏库。
+1. Arch 安装包的登录会话名为 Niri。从源码构建并运行 `./install.sh` 安装 Misari 和 wallpaperd 时，选择 Misari 会话。个人配置放在 `~/.config/niri/config.kdl`，可从 [默认配置](niri/resources/default-config.kdl) 开始。
+2. 按 [wallpaperd 使用指南](tools/wallpaperd/README.md#快速上手) 启动壁纸服务，从应用菜单打开 Misari Wallpapers。
+3. 按 [GalScaler 使用指南](tools/galscaler/README.md#构建与启动) 准备游戏运行环境，再打开 GalScaler。
 
 保存 niri 配置后会自动生效。修改后可在终端运行 `niri validate` 检查配置是否有误。
 
