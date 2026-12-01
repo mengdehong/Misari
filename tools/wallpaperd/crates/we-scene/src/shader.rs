@@ -367,9 +367,17 @@ fn expand(
 }
 
 thread_local! {
-    // Keep glslang's internal state alive across stages, material reloads and scene switches.
-    // Each rendering thread owns one compiler and releases it when the thread exits.
     static SHADER_COMPILER: RefCell<Option<shaderc::Compiler>> = const { RefCell::new(None) };
+}
+
+/// Releases the lazy compiler when a scene build finishes or fails.
+/// Runtime structure updates can reuse the compiler between frames.
+pub(crate) struct CompilerScope;
+
+impl Drop for CompilerScope {
+    fn drop(&mut self) {
+        SHADER_COMPILER.take();
+    }
 }
 
 fn lower(source: &str, stage: shaderc::ShaderKind) -> Result<String> {
