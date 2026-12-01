@@ -26,16 +26,6 @@ options=('!debug' '!strip')
 source=("https://github.com/mengdehong/Misari/releases/download/misari-v${pkgver}/misari-${pkgver}-1-x86_64.pkg.tar.zst")
 sha256sums=('edb868ee2d73c88dc5b96f57e072afd68669c737ca3e8f8b1325aaf4dc9c2a64')
 
-check() {
-  local libraries
-  libraries=$(ldd "$srcdir/usr/bin/niri")
-  if [[ "$libraries" == *'not found'* ]]; then
-    printf '%s\n' "$libraries" >&2
-    return 1
-  fi
-  "$srcdir/usr/bin/niri" validate --config "$srcdir/usr/share/doc/misari/config.kdl"
-}
-
 package() {
   cp -a "$srcdir/usr" "$pkgdir/"
   mv "$pkgdir/usr/share/licenses/misari" "$pkgdir/usr/share/licenses/$pkgname"

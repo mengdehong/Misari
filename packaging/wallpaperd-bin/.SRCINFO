@@ -7,7 +7,6 @@ pkgbase = wallpaperd-bin
 	license = GPL-3.0-or-later
 	license = BSD-3-Clause
 	license = LicenseRef-Chromium
-	makedepends = python
 	depends = alsa-lib
 	depends = at-spi2-core
 	depends = cairo
