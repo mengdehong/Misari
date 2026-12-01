@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -368,9 +368,27 @@ fn expand(
 }
 
 const COMPILER_IDLE: Duration = Duration::from_secs(5);
+const SHADER_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const SHADER_CACHE_ENTRIES: usize = 128;
+
+struct LoweredShader {
+    stage: shaderc::ShaderKind,
+    source: Box<str>,
+    gles: Box<str>,
+}
+
+struct ShaderLowering {
+    compiler: Option<(shaderc::Compiler, Instant)>,
+    cache: VecDeque<LoweredShader>,
+    cache_bytes: usize,
+}
 
 thread_local! {
-    static SHADER_COMPILER: RefCell<Option<(shaderc::Compiler, Instant)>> = const { RefCell::new(None) };
+    static SHADER_LOWERING: RefCell<ShaderLowering> = const { RefCell::new(ShaderLowering {
+        compiler: None,
+        cache: VecDeque::new(),
+        cache_bytes: 0,
+    }) };
 }
 
 /// Releases the lazy compiler when a scene build finishes or fails.
@@ -379,31 +397,58 @@ pub(crate) struct CompilerScope;
 
 impl Drop for CompilerScope {
     fn drop(&mut self) {
-        SHADER_COMPILER.take();
+        SHADER_LOWERING.with_borrow_mut(|state| state.compiler = None);
     }
 }
 
 /// Releases the current thread's idle shader compiler or returns its release deadline.
 pub fn maintain_shader_compiler(now: Instant) -> Option<Instant> {
-    SHADER_COMPILER.with_borrow_mut(|cached| {
-        let (_, deadline) = cached.as_ref()?;
+    SHADER_LOWERING.with_borrow_mut(|state| {
+        let (_, deadline) = state.compiler.as_ref()?;
         if *deadline > now {
             return Some(*deadline);
         }
-        *cached = None;
+        state.compiler = None;
         None
     })
 }
 
 fn lower(source: &str, stage: shaderc::ShaderKind) -> Result<String> {
-    SHADER_COMPILER.with_borrow_mut(|cached| {
-        let compiler = match cached.take() {
+    SHADER_LOWERING.with_borrow_mut(|state| {
+        if let Some(index) = state
+            .cache
+            .iter()
+            .rposition(|shader| shader.stage == stage && shader.source.as_ref() == source)
+        {
+            let shader = state.cache.remove(index).unwrap();
+            let gles = shader.gles.to_string();
+            state.cache.push_back(shader);
+            return Ok(gles);
+        }
+
+        let compiler = match state.compiler.take() {
             Some((compiler, _)) => compiler,
             None => shaderc::Compiler::new()?,
         };
-        let result = lower_with_compiler(&compiler, source, stage);
-        *cached = Some((compiler, Instant::now() + COMPILER_IDLE));
-        result
+        let gles = lower_with_compiler(&compiler, source, stage);
+        state.compiler = Some((compiler, Instant::now() + COMPILER_IDLE));
+        let gles = gles?;
+        let bytes = source.len() + gles.len();
+        if bytes <= SHADER_CACHE_BYTES {
+            while state.cache.len() >= SHADER_CACHE_ENTRIES
+                || state.cache_bytes + bytes > SHADER_CACHE_BYTES
+            {
+                let evicted = state.cache.pop_front().unwrap();
+                state.cache_bytes -= evicted.source.len() + evicted.gles.len();
+            }
+            state.cache.push_back(LoweredShader {
+                stage,
+                source: source.into(),
+                gles: gles.as_str().into(),
+            });
+            state.cache_bytes += bytes;
+        }
+        Ok(gles)
     })
 }
 
@@ -1928,12 +1973,18 @@ mod tests {
     #[test]
     fn worker_compiler_preserves_stages_and_recovers_after_errors() {
         std::thread::spawn(|| {
+            let scope = CompilerScope;
             let vertex = "#version 450\nvoid main(){gl_Position=vec4(0,0,0,1);}";
             let fragment = "#version 450\nout vec4 color;void main(){color=vec4(1);}";
             let expected = lower(vertex, shaderc::ShaderKind::Vertex).unwrap();
             assert!(lower(vertex, shaderc::ShaderKind::Fragment).is_err());
             let compiled = lower(fragment, shaderc::ShaderKind::Fragment).unwrap();
             assert!(compiled.contains("color = vec4(1.0)"), "{compiled}");
+            let changed = fragment.replace("vec4(1)", "vec4(0)");
+            let changed = lower(&changed, shaderc::ShaderKind::Fragment).unwrap();
+            assert!(changed.contains("color = vec4(0.0)"), "{changed}");
+            drop(scope);
+            assert!(maintain_shader_compiler(Instant::now()).is_none());
             assert_eq!(
                 lower(vertex, shaderc::ShaderKind::Vertex).unwrap(),
                 expected
@@ -1942,6 +1993,10 @@ mod tests {
                 lower(fragment, shaderc::ShaderKind::Fragment).unwrap(),
                 compiled
             );
+            assert!(maintain_shader_compiler(Instant::now()).is_none());
+            assert!(lower(vertex, shaderc::ShaderKind::Fragment).is_err());
+            let deadline = maintain_shader_compiler(Instant::now()).unwrap();
+            assert!(maintain_shader_compiler(deadline).is_none());
         })
         .join()
         .unwrap();

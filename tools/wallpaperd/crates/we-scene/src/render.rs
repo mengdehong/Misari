@@ -66,6 +66,7 @@ pub struct Renderer {
     pointer_buttons: Vec<([f32; 2], bool)>,
     last_time: Option<f32>,
     has_frame: bool,
+    particle_prewarm_time: Option<f32>,
     last_delta: f32,
     script_clock: Option<wallpaper_media::clock::Timeline>,
     settling: bool,
@@ -413,6 +414,9 @@ impl Renderer {
             .all(|p| !(p.state.visible || self.compose_node_needed(p.index)) || p.ready())
             && self.media_system.ready()
     }
+    pub fn particle_prewarm_time(&self) -> Option<f32> {
+        self.particle_prewarm_time
+    }
     pub fn attach_media(
         &mut self,
         context: wallpaper_media::RenderContext,
@@ -708,6 +712,7 @@ impl Renderer {
             pointer_buttons: Vec::new(),
             last_time: None,
             has_frame: false,
+            particle_prewarm_time: None,
             last_delta: 0.0,
             script_clock: None,
             settling: false,
@@ -1370,6 +1375,7 @@ impl Renderer {
         fit: Fit,
         time: f32,
     ) -> Result<()> {
+        let retrying_particles = self.particle_prewarm_time.take() == Some(time);
         ensure!(
             output.iter().all(|v| *v > 0) && time.is_finite(),
             "invalid render arguments"
@@ -1386,7 +1392,7 @@ impl Renderer {
         } else {
             time
         };
-        if self.runtime.scripts.is_some() {
+        if !retrying_particles && self.runtime.scripts.is_some() {
             self.script_clock = Some(wallpaper_media::clock::Timeline {
                 position_ns: (time as f64 * 1e9) as u64,
                 sampled_ns: wallpaper_media::clock::now(),
@@ -1398,7 +1404,8 @@ impl Renderer {
         } else {
             self.last_time.map_or(0.0, |last| (time - last).max(0.0))
         };
-        let prewarming_same_time = self.last_time == Some(time) && !self.ready();
+        let prewarming_same_time =
+            retrying_particles || (self.last_time == Some(time) && !self.ready());
         if self.last_time.is_some_and(|last| time < last) {
             self.reset_feedback();
             self.has_frame = false;
@@ -1420,7 +1427,7 @@ impl Renderer {
             self.last_time = Some(time);
         }
         self.settling = self.filtered != pointer || self.previous != self.filtered;
-        let animation_values = if !self.paused {
+        let animation_values = if !self.paused && !retrying_particles {
             self.runtime.animate(time)?
         } else {
             Vec::new()
@@ -1555,6 +1562,7 @@ impl Renderer {
         }
         self.media_system
             .pause(self.paused, &self.runtime.objects)?;
+        let mut prewarming_particles = false;
         if !self.particles.is_empty() {
             let emission_sources = self.emission_sources(view, time, delta, &states)?;
             let mut colliders = HashMap::new();
@@ -1625,6 +1633,7 @@ impl Renderer {
                         self.runtime.scripts.is_some(),
                         view,
                     )?);
+                    prewarming_particles |= !particle.ready();
                 }
             }
             if !particle_changes.is_empty() {
@@ -1646,6 +1655,7 @@ impl Renderer {
         // Wait for catch-up before the first frame. Once playback has started,
         // new particle children must not freeze independent background shaders.
         if !self.has_frame && !self.ready() {
+            self.particle_prewarm_time = prewarming_particles.then_some(time);
             return Ok(());
         }
         if self.capture_backdrop

@@ -441,17 +441,31 @@ fn storage_vectors_layer_world_and_texture_clock_have_independent_checked_state(
     );
 }
 #[test]
-fn returning_tracked_vectors_keeps_identity_across_many_frames() {
+fn property_vector_callbacks_keep_initial_values_and_commit_only_returns() {
     let (_temp, assets) = assets();
-    let source = "let original; export function init(v){original=v;return v;} export function update(v){if(v!==original)throw Error('vector identity changed');v.x+=1;return v;}";
+    let source = r#"
+        let initial, handle;
+        export function init(value) {
+            initial = value;
+            handle = thisObject.origin ?? thisObject.color1;
+            return value;
+        }
+        export function update(value) {
+            if ((thisObject.origin ?? thisObject.color1) !== handle) throw Error('layer handle changed');
+            value.x = initial.x + 1;
+            value.y += 1;
+            if (engine.runtime > 0) return value;
+        }
+    "#;
     let node = json!({"id":1,"origin":{"value":"1 2 3","script":source},"effects":[{"passes":[{"constantshadervalues":{"color1":{"value":"4 5 6","script":source}}}]}]});
     let mut scripts = Scripts::load(&assets, &[node], &Properties::new(), [100.0; 2], 42)
         .unwrap()
         .unwrap();
-    for index in 0..1024 {
+    assert_eq!(scripts.frame(&frame(0., 1. / 60.)).unwrap(), json!([]));
+    for index in 1..=1024 {
         let patch = scripts.frame(&frame(index as f32 / 60., 1. / 60.)).unwrap();
         for (path, expected) in [
-            (json!(["origin"]), json!([index + 2, 2, 3])),
+            (json!(["origin"]), json!([2, index + 2, 3])),
             (
                 json!([
                     "effects",
@@ -461,7 +475,7 @@ fn returning_tracked_vectors_keeps_identity_across_many_frames() {
                     "constantshadervalues",
                     "color1"
                 ]),
-                json!([index + 5, 5, 6]),
+                json!([5, index + 5, 6]),
             ),
         ] {
             assert!(

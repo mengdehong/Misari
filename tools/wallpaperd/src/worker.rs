@@ -529,6 +529,28 @@ struct Pending {
     deadline: Instant,
     next_frame: Instant,
 }
+enum CandidateFrame {
+    Render,
+    RetryParticles(f32),
+    Present,
+}
+
+impl Pending {
+    fn frame_work(&self, frame_ready: bool, now: Instant) -> Option<(Instant, CandidateFrame)> {
+        let candidate = self.candidate.as_ref()?;
+        if candidate.ready() {
+            return frame_ready.then_some((now, CandidateFrame::Present));
+        }
+        if let Some(time) = candidate.particle_prewarm_time() {
+            if now < self.next_frame {
+                return Some((now, CandidateFrame::RetryParticles(time)));
+            }
+        } else if !frame_ready || !candidate.needs_render() {
+            return None;
+        }
+        Some((self.next_frame, CandidateFrame::Render))
+    }
+}
 /// A selection has one acknowledgement point: first frame committed, then flushed.
 #[derive(Default)]
 enum Switch {
@@ -1210,9 +1232,13 @@ impl Presenter {
     }
 
     pub fn drain_wake(&mut self) -> io::Result<()> {
-        if let Some(pending) = self.switch.pending_mut() {
-            // Decoder/browser readiness wins over the fallback preparation timer;
-            // a low playback ceiling must not delay a newly available first frame.
+        if let Some(pending) = self.switch.pending_mut()
+            && pending
+                .candidate
+                .as_ref()
+                .and_then(Content::particle_prewarm_time)
+                .is_none()
+        {
             pending.next_frame = Instant::now();
         }
         let mut bytes = [0; 256];
@@ -1286,16 +1312,18 @@ impl Presenter {
             self.update_engines()?;
             self.runtime(Ok(()));
         }
-        let candidate_due = self
+        let frame_ready = matches!(self.frame_callback, FrameCallback::Ready);
+        let rendering_started = Instant::now();
+        let candidate_work = self
             .switch
             .pending()
-            .is_some_and(|p| p.candidate.is_some() && p.next_frame <= Instant::now());
-        if !matches!(self.frame_callback, FrameCallback::Ready)
-            || (!candidate_due && self.last_presented.elapsed() < self.interval())
+            .and_then(|p| p.frame_work(frame_ready, rendering_started))
+            .filter(|(deadline, _)| *deadline <= rendering_started);
+        if candidate_work.is_none()
+            && (!frame_ready || self.last_presented.elapsed() < self.interval())
         {
             return Ok(());
         }
-        let rendering_started = Instant::now();
         let Some(gpu) = &self.gpu else {
             return Ok(());
         };
@@ -1305,16 +1333,25 @@ impl Presenter {
             .is_some_and(|p| p.transition != Transition::Cut)
             && self.current.is_some()
             && !self.failed;
-        if candidate_due && let Some(pending) = self.switch.pending_mut() {
-            pending.next_frame =
-                rendering_started + Duration::from_secs_f64(1.0 / f64::from(pending.playback.fps));
+        if let Some((_, work)) = candidate_work {
+            let pending = self.switch.pending_mut().unwrap();
             let candidate = pending.candidate.as_mut().unwrap();
-            if candidate.needs_render()
-                && let Err(error) = candidate.render(gpu)
-            {
+            let result = match work {
+                CandidateFrame::Render => {
+                    pending.next_frame = rendering_started
+                        + Duration::from_secs_f64(1.0 / f64::from(pending.playback.fps));
+                    candidate.render(gpu)
+                }
+                CandidateFrame::RetryParticles(time) => candidate.retry_particle_prewarm(gpu, time),
+                CandidateFrame::Present => Ok(false),
+            };
+            if let Err(error) = result {
                 self.fail(Error::new("load_failed", error.to_string()));
                 return Ok(());
             }
+        }
+        if !frame_ready {
+            return Ok(());
         }
         let switch = self.switch.candidate().is_some_and(Content::ready);
         if !switch && self.last_presented.elapsed() < self.interval() {
@@ -1399,8 +1436,11 @@ impl Presenter {
             }
             content.report_swap();
             self.confirm_first_commit(qh);
-            self.last_presented =
-                frame_anchor(self.last_presented, rendering_started, self.interval());
+            self.last_presented = if switch {
+                rendering_started
+            } else {
+                frame_anchor(self.last_presented, rendering_started, self.interval())
+            };
             self.frame_callback = FrameCallback::Waiting(Instant::now());
             self.repaint = false;
             self.buffer = None;
@@ -1532,16 +1572,15 @@ impl Presenter {
             || self.current.as_ref().is_some_and(Content::needs_render);
         let frame_ready = matches!(self.frame_callback, FrameCallback::Ready);
         let render = (work && frame_ready).then(|| self.last_presented + self.interval());
-        let candidate = self
+        let now = Instant::now();
+        let candidate = match self
             .switch
             .pending()
-            .filter(|p| {
-                frame_ready
-                    && p.candidate
-                        .as_ref()
-                        .is_some_and(|c| c.ready() || c.needs_render())
-            })
-            .map(|p| p.next_frame);
+            .and_then(|p| p.frame_work(frame_ready, now))
+        {
+            Some((_, CandidateFrame::RetryParticles(_))) => return 0,
+            work => work.map(|(deadline, _)| deadline),
+        };
         let throttle = match self.frame_callback {
             FrameCallback::Waiting(start) if !self.throttled && active => {
                 Some(start + CALLBACK_STALL)
