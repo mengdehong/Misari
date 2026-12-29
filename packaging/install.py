@@ -231,6 +231,10 @@ def main():
     session_desktop = (resources / "niri.desktop").read_text().replace("Name=Niri", "Name=Misari")
     session_desktop = session_desktop.replace("Exec=niri-session", f"Exec={desktop_argument(str(prefix / 'bin/niri-session'))}")
     atomic_write(prefix / "share/wayland-sessions/misari.desktop", session_desktop.encode())
+    desktop = (resources / "rs.bxt.niri.desktop").read_text().replace("Exec=niri", f"Exec={desktop_argument(str(prefix / 'bin/niri'))}")
+    atomic_write(prefix / "share/applications/rs.bxt.niri.desktop", desktop.encode())
+    atomic_copy(resources / "niri.png", prefix / "share/icons/hicolor/256x256/apps/niri.png", 0o644)
+    atomic_copy(resources / "niri.svg", prefix / "share/icons/hicolor/scalable/apps/niri.svg", 0o644)
     units = prefix / "share/systemd/user"
     for name, source, arguments in (
         ("niri", resources / "niri.service", "--session"),

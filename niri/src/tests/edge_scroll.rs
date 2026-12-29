@@ -1,4 +1,4 @@
-use niri_config::{Action, Config};
+use niri_config::{Action, BoundAction, Config};
 use smithay::backend::input::{AxisSource, InputEvent, InputTime, KeyState};
 use smithay::input::pointer::MotionEvent;
 use smithay::output::Scale;
@@ -22,7 +22,7 @@ fn config(text: &str) -> Config {
     let mut config = Config::parse_mem(text).unwrap();
     for rule in &mut config.edge_scroll {
         for bind in &mut rule.binds.0 {
-            bind.action = Action::TestAction;
+            bind.action = BoundAction::Press(Action::TestAction);
         }
     }
     config
@@ -212,7 +212,7 @@ fn existing_bindings_win_and_wheel_precision_survives() {
     let mut cfg = config(&text);
     // Native bindings do nothing; an edge binding would increment the counter.
     for bind in &mut cfg.binds.0 {
-        bind.action = Action::FocusWorkspaceUp;
+        bind.action = BoundAction::Press(Action::FocusWorkspaceUp(false));
     }
     let mut f = Fixture::with_config(cfg);
     f.add_output(1, (1920, 1080));
@@ -225,6 +225,13 @@ fn existing_bindings_win_and_wheel_precision_survives() {
         [None; 2],
     );
     assert_eq!(f.niri().test_action_count, 0);
+
+    // A native horizontal binding must not mask a vertical edge binding.
+    let mut f = fixture(&format!(
+        "{RULE}\nbinds {{ WheelScrollLeft {{ focus-workspace-up; }}; }}"
+    ));
+    wheel(&mut f, -120.);
+    assert_eq!(f.niri().test_action_count, 1);
 
     let mut f = fixture(RULE);
     for _ in 0..3 {

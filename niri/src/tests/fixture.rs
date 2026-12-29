@@ -218,3 +218,27 @@ fn wayland_clients_see_only_their_seat() {
     assert_eq!(names(&mut fixture, user), ["headless"]);
     assert_eq!(names(&mut fixture, agent), ["niri-agent"]);
 }
+
+#[test]
+fn destroying_a_pending_lock_cancels_it() {
+    use crate::niri::LockState;
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    f.roundtrip(id);
+    let client = f.client(id);
+    let lock = client
+        .state
+        .lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&client.qh, ());
+    f.roundtrip(id);
+    assert!(matches!(
+        f.niri().lock_state,
+        LockState::WaitingForSurfaces { .. }
+    ));
+    lock.destroy();
+    f.roundtrip(id);
+    assert!(matches!(f.niri().lock_state, LockState::Unlocked));
+}

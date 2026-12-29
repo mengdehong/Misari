@@ -1123,8 +1123,9 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 if *closing_pinned != pinned {
                     continue;
                 }
-                let elem = closing.render(ctx.as_gles(), view_rect, scale);
-                push(elem.into());
+                if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
+                    push(elem.into());
+                }
             }
         }
 

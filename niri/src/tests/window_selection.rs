@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use niri_config::window_filter::WindowFilter;
 use niri_config::{Action, Config};
+use smithay::backend::input::InputTime;
 
 use super::client::ClientId;
 use super::Fixture;
@@ -13,7 +14,14 @@ fn filter(properties: &str) -> WindowFilter {
         "binds {{ Mod+B {{ focus-window-matching {properties}; }}; }}"
     ))
     .unwrap();
-    let Action::FocusWindowMatching(filter) = config.binds.0.into_iter().next().unwrap().action
+    let Action::FocusWindowMatching(filter) = config
+        .binds
+        .0
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_action(true)
+        .unwrap()
     else {
         unreachable!()
     };
@@ -120,30 +128,33 @@ fn window_selection_focus_preserves_current_match_and_uses_mru() {
         f.niri_focus_output(2);
         let other = open(&mut f, client, Some("terminal"), "Other");
         set_history(&mut f, Some(first));
-        f.niri_state().do_action(action.clone(), false);
+        f.niri_state()
+            .do_action(action.clone(), false, InputTime::now());
         f.double_roundtrip(client);
         assert_eq!(f.niri().layout.focus().unwrap().id().get(), first);
         assert_eq!(f.niri().layout.active_workspace().unwrap().id(), source);
         assert_eq!(workspace_of(&mut f, second), source);
 
         // An explicit choice remains focused, even if another match is more recent.
-        f.niri_state().do_action(Action::FocusWindow(second), false);
+        f.niri_state()
+            .do_action(Action::FocusWindow(second), false, InputTime::now());
         f.double_roundtrip(client);
         set_history(&mut f, Some(first));
         for action in [
             action.clone(),
             Action::FocusWindowMatching(filter(r#"title="missing""#)),
         ] {
-            f.niri_state().do_action(action, false);
+            f.niri_state().do_action(action, false, InputTime::now());
             f.double_roundtrip(client);
             assert_eq!(f.niri().layout.focus().unwrap().id().get(), second);
         }
         assert!(f.niri().pending_window_launches.is_empty());
 
-        f.niri_state().do_action(Action::FocusWindow(other), false);
+        f.niri_state()
+            .do_action(Action::FocusWindow(other), false, InputTime::now());
         f.double_roundtrip(client);
         set_history(&mut f, None);
-        f.niri_state().do_action(action, false);
+        f.niri_state().do_action(action, false, InputTime::now());
         f.double_roundtrip(client);
         assert_eq!(
             f.niri().layout.focus().unwrap().id().get(),
@@ -212,10 +223,11 @@ fn focus_or_spawn_launch_lifecycle() {
         }
         assert!(f.ipc_action(invalid).is_err());
     }
-    f.niri_state().handle_bind(bind.clone());
+    f.niri_state()
+        .handle_bind(bind.clone(), true, InputTime::now());
     let deadline = f.niri().pending_window_launches[0].deadline;
     f.ipc_action(action.clone()).unwrap();
-    f.niri_state().handle_bind(bind);
+    f.niri_state().handle_bind(bind, true, InputTime::now());
     assert_eq!(f.niri().pending_window_launches.len(), 1);
     assert_eq!(f.niri().pending_window_launches[0].deadline, deadline);
 
@@ -245,7 +257,7 @@ fn focus_or_spawn_failure_and_timeout_allow_retry() {
         filter(r#"app-id="^browser$""#),
         vec!["/nonexistent/niri-focus-or-spawn-test".into()],
     );
-    f.niri_state().do_action(failed, false);
+    f.niri_state().do_action(failed, false, InputTime::now());
     assert_eq!(f.niri().pending_window_launches.len(), 1);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !f.niri().pending_window_launches.is_empty() {
@@ -255,10 +267,11 @@ fn focus_or_spawn_failure_and_timeout_allow_retry() {
     }
 
     let action = focus_or_spawn(r#"app-id="^browser$""#);
-    f.niri_state().do_action(action.clone(), false);
+    f.niri_state()
+        .do_action(action.clone(), false, InputTime::now());
     let token = f.niri().pending_window_launches[0].token.clone();
     f.niri().pending_window_launches[0].deadline = Instant::now();
-    f.niri_state().do_action(action, false);
+    f.niri_state().do_action(action, false, InputTime::now());
     assert_eq!(f.niri().pending_window_launches.len(), 1);
     assert_ne!(f.niri().pending_window_launches[0].token, token);
 }
@@ -276,7 +289,8 @@ fn recall_moves_floating_window_to_current_workspace() {
     let action = recall(r#"app-id="browser""#, false);
     // Repeating the action while already here must also preserve floating state.
     for _ in 0..2 {
-        f.niri_state().do_action(action.clone(), false);
+        f.niri_state()
+            .do_action(action.clone(), false, InputTime::now());
         f.double_roundtrip(client);
         assert_eq!(workspace_of(&mut f, browser), target);
         assert_eq!(f.niri().layout.focus().unwrap().id().get(), browser);
@@ -295,13 +309,17 @@ fn recall_launch_places_window_without_switching_back() {
     let home = open(&mut f, client, Some("terminal"), "Home");
     let target = workspace_of(&mut f, home);
     let action = recall(r#"app-id="browser""#, true);
-    f.niri_state().do_action(action.clone(), false);
-    f.niri_state().do_action(action, false);
+    f.niri_state()
+        .do_action(action.clone(), false, InputTime::now());
+    f.niri_state().do_action(action, false, InputTime::now());
     assert_eq!(f.niri().pending_window_launches.len(), 1);
     f.niri_focus_output(2);
     let away = open(&mut f, client, Some("terminal"), "Away");
-    f.niri_state()
-        .do_action(focus_or_spawn(r#"app-id="browser""#), false);
+    f.niri_state().do_action(
+        focus_or_spawn(r#"app-id="browser""#),
+        false,
+        InputTime::now(),
+    );
     let niri = f.niri();
     assert_eq!(niri.pending_window_launches.len(), 2);
     for request in &niri.pending_window_launches {

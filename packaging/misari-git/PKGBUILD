@@ -1,9 +1,9 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC2154
 pkgname=misari-git
-pkgver=26.4.0.v1.1.r51.g97172d1
+pkgver=26.12.0.v1.0.r88.gd24b20b
 pkgrel=1
-_upstreamver=26.4.0
+_upstreamver=26.12.0
 if [[ -n ${MISARI_RELEASE_VERSION:-} ]]; then
   pkgname=misari
   pkgver=$MISARI_RELEASE_VERSION
@@ -19,12 +19,13 @@ depends=(
   'libpipewire' 'libxkbcommon' 'libglvnd' 'mesa' 'pango' 'pixman'
   'seatd' 'systemd' 'systemd-libs' 'wayland' 'xdg-desktop-portal' 'xdg-desktop-portal-impl'
 )
-makedepends=('git' 'rust>=1.87' 'clang' 'pkgconf')
+makedepends=('git' 'rust>=1.88' 'clang' 'pkgconf')
 optdepends=(
   'python-gobject: query window controls with niri-agent-ui'
   'at-spi2-core: accessibility support for niri-agent-ui'
   'xwayland-satellite: X11 application support'
-  'xdg-desktop-portal-gnome: screencasting'
+  'xdg-desktop-portal-gnome: screencasting, remote desktop and global shortcuts'
+  'gnome-control-center: global shortcut configuration dialog'
   'xdg-desktop-portal-gtk: file chooser and other desktop portals'
 )
 provides=("misari=${pkgver%%.r*}" "niri=$_upstreamver" 'wayland-compositor')
@@ -78,6 +79,9 @@ package() {
   install -Dm755 "$resources/niri-session" "$pkgdir/usr/bin/niri-session"
   install -Dm755 "$resources/niri-agent-ui" "$pkgdir/usr/bin/niri-agent-ui"
   install -Dm644 "$resources/niri.desktop" "$pkgdir/usr/share/wayland-sessions/niri.desktop"
+  install -Dm644 "$resources/rs.bxt.niri.desktop" "$pkgdir/usr/share/applications/rs.bxt.niri.desktop"
+  install -Dm644 "$resources/niri.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/niri.png"
+  install -Dm644 "$resources/niri.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/niri.svg"
   install -Dm644 "$resources/niri.service" "$pkgdir/usr/lib/systemd/user/niri.service"
   sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/niri --session|' \
     "$pkgdir/usr/lib/systemd/user/niri.service"

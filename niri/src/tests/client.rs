@@ -10,6 +10,7 @@ use std::time::Duration;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_v1::ExtSessionLockV1};
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1};
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
@@ -39,6 +40,10 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
+use crate::protocols::raw::xx_hotkey::v1::client::xx_hotkey_manager_v1::{
+    self, XxHotkeyManagerV1,
+};
+use crate::protocols::raw::xx_hotkey::v1::client::xx_hotkey_v1::{self, XxHotkeyV1};
 use crate::utils::id::IdCounter;
 
 pub struct Client {
@@ -62,9 +67,15 @@ pub struct State {
     pub xdg_wm_base: Option<XdgWmBase>,
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
+    pub virtual_pointer: Option<ZwlrVirtualPointerV1>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    pub lock_manager: Option<ExtSessionLockManagerV1>,
+    pub hotkey_manager: Option<XxHotkeyManagerV1>,
+
+    pub hotkey_events: Vec<HotkeyEvent>,
+    pub hotkey_events_looked_at: usize,
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
@@ -119,7 +130,7 @@ pub struct Keyboard {
 #[derive(Debug)]
 pub enum KeyboardEvent {
     Enter {
-        keys: Vec<u8>,
+        keys: Vec<u32>,
     },
     Leave,
     Key {
@@ -132,6 +143,15 @@ pub enum KeyboardEvent {
         locked: u32,
         group: u32,
     },
+}
+
+#[derive(Debug)]
+pub enum HotkeyEvent {
+    Bound,
+    Denied(String),
+    Revoked(String),
+    Triggered,
+    Released,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,6 +198,18 @@ pub struct ClientId(u64);
 impl ClientId {
     fn next() -> ClientId {
         ClientId(CLIENT_ID_COUNTER.next())
+    }
+}
+
+impl fmt::Display for HotkeyEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HotkeyEvent::Bound => write!(f, "bound"),
+            HotkeyEvent::Denied(message) => write!(f, "denied: {message}"),
+            HotkeyEvent::Revoked(message) => write!(f, "revoked: {message}"),
+            HotkeyEvent::Triggered => write!(f, "triggered"),
+            HotkeyEvent::Released => write!(f, "released"),
+        }
     }
 }
 
@@ -263,9 +295,14 @@ impl Client {
             xdg_wm_base: None,
             layer_shell: None,
             virtual_pointer_manager: None,
+            virtual_pointer: None,
             spbm: None,
             viewporter: None,
             ksim: None,
+            lock_manager: None,
+            hotkey_manager: None,
+            hotkey_events: Vec::new(),
+            hotkey_events_looked_at: 0,
             windows: Vec::new(),
             layers: Vec::new(),
         };
@@ -426,10 +463,56 @@ impl State {
         surface.recent_keyboard_events()
     }
 
+    pub fn format_recent_keyboard_events(&mut self, surface: &WlSurface) -> String {
+        let surface = self.surfaces.get_mut(surface).unwrap();
+        surface.format_recent_keyboard_events()
+    }
+
     pub fn inhibit_shortcuts(&self, surface: &WlSurface) -> ZwpKeyboardShortcutsInhibitorV1 {
         let ksim = self.ksim.as_ref().unwrap();
         let seat = self.seats.keys().next().unwrap();
         ksim.inhibit_shortcuts(surface, seat, &self.qh, ())
+    }
+
+    pub fn bind_key_hotkey(
+        &self,
+        keysym: u32,
+        modifiers: xx_hotkey_manager_v1::Modifiers,
+    ) -> XxHotkeyV1 {
+        let manager = self.hotkey_manager.as_ref().unwrap();
+        let hotkey = manager.create_hotkey(&self.qh, ());
+        hotkey.set_key_trigger(keysym, modifiers);
+        hotkey.commit();
+        hotkey
+    }
+
+    pub fn bind_button_hotkey(
+        &self,
+        button: u32,
+        modifiers: xx_hotkey_manager_v1::Modifiers,
+    ) -> XxHotkeyV1 {
+        let manager = self.hotkey_manager.as_ref().unwrap();
+        let hotkey = manager.create_hotkey(&self.qh, ());
+        hotkey.set_button_trigger(button, modifiers);
+        hotkey.commit();
+        hotkey
+    }
+
+    pub fn recent_hotkey_events(&mut self) -> impl Iterator<Item = &HotkeyEvent> {
+        let start = self.hotkey_events_looked_at;
+        self.hotkey_events_looked_at = self.hotkey_events.len();
+        self.hotkey_events[start..].iter()
+    }
+
+    pub fn virtual_pointer(&mut self) -> ZwlrVirtualPointerV1 {
+        if let Some(pointer) = &self.virtual_pointer {
+            return pointer.clone();
+        }
+
+        let manager = self.virtual_pointer_manager.as_ref().unwrap();
+        let pointer = manager.create_virtual_pointer(None, &self.qh, ());
+        self.virtual_pointer = Some(pointer.clone());
+        pointer
     }
 }
 
@@ -590,6 +673,17 @@ impl Surface {
         self.keyboard_events_looked_at = self.keyboard_events_received.len();
         self.keyboard_events_received[start..].iter()
     }
+
+    pub fn format_recent_keyboard_events(&mut self) -> String {
+        let mut buf = String::new();
+        for event in self.recent_keyboard_events() {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            write!(buf, "{event}").unwrap();
+        }
+        buf
+    }
 }
 
 impl Dispatch<WlCallback, Arc<SyncData>> for State {
@@ -656,6 +750,11 @@ impl Dispatch<WlRegistry, ()> for State {
                         ZwpKeyboardShortcutsInhibitManagerV1::interface().version,
                     );
                     state.ksim = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ExtSessionLockManagerV1::interface().name {
+                    state.lock_manager = Some(registry.bind(name, 1, qh, ()));
+                } else if interface == XxHotkeyManagerV1::interface().name {
+                    let version = min(version, XxHotkeyManagerV1::interface().version);
+                    state.hotkey_manager = Some(registry.bind(name, version, qh, ()));
                 }
 
                 let global = Global {
@@ -744,6 +843,10 @@ impl Dispatch<WlKeyboard, WlSeat> for State {
             wl_keyboard::Event::Keymap { .. } => (),
             wl_keyboard::Event::Enter { surface, keys, .. } => {
                 keyboard.surface = Some(surface.clone());
+
+                // The order is arbitrary, but we need a fixed order for our tests.
+                let mut keys: Vec<u32> = bytemuck::pod_collect_to_vec(&keys);
+                keys.sort_unstable();
 
                 let event = KeyboardEvent::Enter { keys };
                 let surface = state.surfaces.get_mut(&surface).unwrap();
@@ -839,6 +942,8 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
     }
 }
 
+wayland_client::delegate_noop!(State: ExtSessionLockManagerV1);
+wayland_client::delegate_noop!(State: ignore ExtSessionLockV1);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerV1);
 
@@ -909,9 +1014,10 @@ impl Dispatch<XdgToplevel, ()> for State {
                 let configure = &mut window.pending_configure;
                 configure.size = (width, height);
                 configure.states = states
-                    .chunks_exact(4)
-                    .flat_map(TryInto::<[u8; 4]>::try_into)
-                    .map(u32::from_ne_bytes)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| u32::from_ne_bytes(*x))
                     .flat_map(xdg_toplevel::State::try_from)
                     .collect();
             }
@@ -1041,5 +1147,38 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
             zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => (),
             _ => unreachable!(),
         }
+    }
+}
+
+impl Dispatch<XxHotkeyManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XxHotkeyManagerV1,
+        _event: <XxHotkeyManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<XxHotkeyV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &XxHotkeyV1,
+        event: <XxHotkeyV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            xx_hotkey_v1::Event::Bound => HotkeyEvent::Bound,
+            xx_hotkey_v1::Event::Denied { message, .. } => HotkeyEvent::Denied(message),
+            xx_hotkey_v1::Event::Revoked { message } => HotkeyEvent::Revoked(message),
+            xx_hotkey_v1::Event::Triggered { .. } => HotkeyEvent::Triggered,
+            xx_hotkey_v1::Event::Released { .. } => HotkeyEvent::Released,
+        };
+        state.hotkey_events.push(event);
     }
 }

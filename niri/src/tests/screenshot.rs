@@ -12,6 +12,7 @@ fn capture(id: Option<u64>, path: Option<String>, wait: bool) -> Action {
         id,
         path,
         silent: true,
+        send_notification: true,
         wait,
         write_to_disk: true,
         show_pointer: false,

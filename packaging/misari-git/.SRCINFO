@@ -1,12 +1,12 @@
 pkgbase = misari-git
 	pkgdesc = Personal niri fork with a scrollable tiling Wayland desktop
-	pkgver = 26.4.0.v1.1.r51.g97172d1
+	pkgver = 26.12.0.v1.0.r88.gd24b20b
 	pkgrel = 1
 	url = https://github.com/mengdehong/Misari
 	arch = x86_64
 	license = GPL-3.0-or-later
 	makedepends = git
-	makedepends = rust>=1.87
+	makedepends = rust>=1.88
 	makedepends = clang
 	makedepends = pkgconf
 	depends = cairo
@@ -30,10 +30,11 @@ pkgbase = misari-git
 	optdepends = python-gobject: query window controls with niri-agent-ui
 	optdepends = at-spi2-core: accessibility support for niri-agent-ui
 	optdepends = xwayland-satellite: X11 application support
-	optdepends = xdg-desktop-portal-gnome: screencasting
+	optdepends = xdg-desktop-portal-gnome: screencasting, remote desktop and global shortcuts
+	optdepends = gnome-control-center: global shortcut configuration dialog
 	optdepends = xdg-desktop-portal-gtk: file chooser and other desktop portals
-	provides = misari=26.4.0.v1.1
-	provides = niri=26.4.0
+	provides = misari=26.12.0.v1.0
+	provides = niri=26.12.0
 	provides = wayland-compositor
 	conflicts = misari
 	conflicts = niri

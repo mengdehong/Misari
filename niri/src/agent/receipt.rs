@@ -95,7 +95,7 @@ pub(super) struct Watch {
     /// When the last answered ping was sent.
     answered: Option<Instant>,
     /// Toplevels of the client that were waiting for their first commit before the action.
-    unmapped_before: HashSet<ObjectId>,
+    unmapped_before: Vec<ObjectId>,
 }
 
 /// State of the target window and its surroundings, to compare against after an action.
@@ -119,7 +119,7 @@ impl State {
             .ok_or_else(|| format!("window {window_id} has no client"))?
             .id();
         let shell = mapped.toplevel().client();
-        let unmapped_before = self.agent_unmapped_of(&client);
+        let unmapped_before = self.agent_unmapped_of(&client).collect();
 
         let limits = match wait {
             Wait::Capture { .. } => &CAPTURE_LIMITS,
@@ -191,13 +191,15 @@ impl State {
     }
 
     /// Toplevels of a client that haven't had their first commit with a buffer yet.
-    fn agent_unmapped_of(&self, client: &ClientId) -> HashSet<ObjectId> {
+    fn agent_unmapped_of<'a>(
+        &'a self,
+        client: &'a ClientId,
+    ) -> impl Iterator<Item = ObjectId> + 'a {
         self.niri
             .unmapped_windows
             .keys()
-            .filter(|surface| surface.client().is_some_and(|c| &c.id() == client))
+            .filter(move |surface| surface.client().is_some_and(|c| &c.id() == client))
             .map(|surface| surface.id())
-            .collect()
     }
 
     /// Whether the watched client may still be working on its response to the action.
@@ -219,14 +221,11 @@ impl State {
             .answered
             .is_some_and(|sent| sent >= watch.start + RESPONSIVE_AFTER);
 
-        let client = watch.client.clone();
-        let before = watch.unmapped_before.clone();
-        let opening = self
-            .agent_unmapped_of(&client)
-            .iter()
-            .any(|surface| !before.contains(surface));
-
-        !responsive || opening
+        let watch = &self.niri.agent.as_ref().unwrap().watches[idx];
+        !responsive
+            || self
+                .agent_unmapped_of(&watch.client)
+                .any(|surface| !watch.unmapped_before.contains(&surface))
     }
 
     fn agent_wait_tick(&mut self, id: u64) -> TimeoutAction {
@@ -475,10 +474,7 @@ pub(super) fn popup_surfaces(mapped: &Mapped) -> Vec<(f64, f64)> {
         .filter_map(|(popup, offset)| match popup {
             PopupKind::Xdg(ref xdg) => {
                 let origin = offset - popup.geometry().loc;
-                Some((
-                    popup_depth(&xdg),
-                    (f64::from(origin.x), f64::from(origin.y)),
-                ))
+                Some((popup_depth(xdg), (f64::from(origin.x), f64::from(origin.y))))
             }
             _ => None,
         })

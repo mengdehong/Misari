@@ -46,7 +46,6 @@ use crate::layout::LayoutElement as _;
 use crate::niri::{ClientState, NewClient, State};
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::{encompassing_geo, render_to_vec, RenderCtx, RenderTarget};
-use crate::utils::spawning::spawn_with_env;
 
 const SEAT_NAME: &str = "niri-agent";
 
@@ -472,7 +471,7 @@ impl State {
             // Agent apps shouldn't drive niri.
             (String::from("NIRI_SOCKET"), None),
         ];
-        spawn_with_env(command, None, env);
+        self.spawner.spawn_with_env(command, env);
 
         self.niri
             .event_loop

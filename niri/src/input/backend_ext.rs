@@ -4,9 +4,9 @@ use smithay::backend::winit::WinitVirtualDevice;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
+use smithay::wayland::virtual_pointer::VirtualPointerDevice;
 
 use crate::niri::State;
-use crate::protocols::virtual_pointer::VirtualPointer;
 
 pub trait NiriInputBackend: input::InputBackend<Device = Self::NiriDevice> {
     type NiriDevice: NiriInputDevice;
@@ -55,9 +55,9 @@ impl NiriInputDevice for WinitVirtualDevice {
     }
 }
 
-impl NiriInputDevice for VirtualPointer {
+impl NiriInputDevice for VirtualPointerDevice {
     fn output(&self, _: &State) -> Option<Output> {
-        self.output().cloned()
+        self.output()
     }
 }
 

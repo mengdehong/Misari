@@ -12,6 +12,7 @@ mod floating;
 mod fullscreen;
 mod layer_shell;
 mod pinned;
+mod pointer_warping;
 mod remove_output;
 mod screenshot;
 mod transactions;

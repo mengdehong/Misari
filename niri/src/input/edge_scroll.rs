@@ -217,7 +217,18 @@ impl State {
         let modifiers =
             modifiers_from_state(self.niri.seat.get_keyboard().unwrap().modifier_state());
         let bound = match event.source() {
-            AxisSource::Wheel => self.niri.mods_with_wheel_binds.contains(&modifiers),
+            AxisSource::Wheel => {
+                (amounts[0].is_some_and(|v| v != 0.)
+                    && self
+                        .niri
+                        .mods_with_horizontal_wheel_binds
+                        .contains(&modifiers))
+                    || (amounts[1].is_some_and(|v| v != 0.)
+                        && self
+                            .niri
+                            .mods_with_vertical_wheel_binds
+                            .contains(&modifiers))
+            }
             AxisSource::Finger | AxisSource::Continuous => {
                 self.niri.mods_with_finger_scroll_binds.contains(&modifiers)
             }
@@ -301,7 +312,7 @@ impl State {
                 self.niri.edge_scroll.cancel();
                 break;
             }
-            self.handle_bind(bind);
+            self.handle_bind(bind, true, event.time());
         }
         true
     }

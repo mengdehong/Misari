@@ -2,7 +2,7 @@
 
 从带注释的[默认配置](../resources/default-config.kdl)开始，个人配置放在 `~/.config/niri/config.kdl`（设置了 `XDG_CONFIG_HOME` 时使用该目录）。保存后自动重载，用 `niri validate` 检查语法。
 
-完整配置、使用说明和内部设计按需查阅[基线版本的上游文档](https://github.com/niri-wm/niri/tree/ed22699d99462f61ab171472d3ea67e844ea580d/docs/wiki)。
+完整配置、使用说明和内部设计按需查阅[基线版本的上游文档](https://github.com/niri-wm/niri/tree/v26.12/docs/wiki)。
 
 ## 开发
 

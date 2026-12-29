@@ -117,13 +117,13 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let Action::FocusWindowMatching(filter) = &config.binds.0[0].action else {
+        let Action::FocusWindowMatching(filter) = config.binds.0[0].press_action().unwrap() else {
             panic!("wrong action")
         };
         assert_eq!(filter.app_id.as_deref(), Some("^firefox$"));
         assert_eq!(filter.current_workspace, Some(true));
         assert_eq!(filter.floating, Some(false));
-        let Action::FocusOrSpawn(_, command) = &config.binds.0[1].action else {
+        let Action::FocusOrSpawn(_, command) = config.binds.0[1].press_action().unwrap() else {
             panic!("wrong action")
         };
         assert_eq!(command, &["firefox", "--new-window", ""]);

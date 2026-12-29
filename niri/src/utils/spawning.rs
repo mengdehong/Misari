@@ -1,14 +1,19 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
-use std::{io, thread};
+use std::{env, io, thread};
 
+use anyhow::{bail, Context};
 use atomic::Atomic;
+use futures_util::AsyncWriteExt;
 use libc::{getrlimit, rlim_t, rlimit, setrlimit, RLIMIT_NOFILE};
 use niri_config::Environment;
+use smithay::reexports::rustix;
 use smithay::wayland::xdg_activation::XdgActivationToken;
 
 use crate::utils::expand_home;
@@ -20,6 +25,133 @@ pub static CHILD_DISPLAY: RwLock<Option<String>> = RwLock::new(None);
 
 static ORIGINAL_NOFILE_RLIMIT_CUR: Atomic<rlim_t> = Atomic::new(0);
 static ORIGINAL_NOFILE_RLIMIT_MAX: Atomic<rlim_t> = Atomic::new(0);
+
+struct Message {
+    command: Vec<String>,
+    token: Option<XdgActivationToken>,
+    env: Vec<(String, Option<String>)>,
+    on_spawn: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+pub struct Spawner(async_channel::Sender<Message>);
+
+impl Spawner {
+    pub fn new() -> Spawner {
+        let (sender, receiver) = async_channel::unbounded::<Message>();
+
+        thread::Builder::new()
+            .name("Command Spawner".to_owned())
+            .spawn(move || {
+                async_io::block_on(async {
+                    let mut spawnserver = prepare_spawnserver();
+                    while let Ok(Message {
+                        command,
+                        token,
+                        env,
+                        on_spawn,
+                    }) = receiver.recv().await
+                    {
+                        let Some((command, args)) = command.split_first() else {
+                            continue;
+                        };
+                        let mut spawnee = prepare_command(command, args, token);
+                        for (name, value) in env {
+                            if let Some(value) = value {
+                                spawnee.env(name, value);
+                            } else {
+                                spawnee.env_remove(name);
+                            }
+                        }
+
+                        let server = spawnserver.take();
+                        let child = if let Some(server) = server {
+                            spawn_in_spawnserver(server, spawnee).await
+                        } else {
+                            just_spawn(spawnee)
+                        };
+                        if let Some(report) = on_spawn {
+                            let success = match child {
+                                Some(mut child) => match child.stdout.take() {
+                                    // The spawnserver closes its status pipe on exec and writes
+                                    // a byte on failure. Direct spawning already checked exec.
+                                    Some(mut pipe) => matches!(
+                                        futures_util::AsyncReadExt::read(&mut pipe, &mut [0]).await,
+                                        Ok(0)
+                                    ),
+                                    None => true,
+                                },
+                                None => false,
+                            };
+                            report(success);
+                        }
+                        spawnserver = prepare_spawnserver();
+                    }
+                });
+            })
+            .unwrap();
+
+        Self(sender)
+    }
+
+    /// Spawns the command to run independently of the compositor.
+    pub fn spawn(&self, command: Vec<String>, token: Option<XdgActivationToken>) {
+        let _span = tracy_client::span!();
+
+        if command.is_empty() {
+            return;
+        }
+
+        if let Err(err) = self.0.send_blocking(Message {
+            command,
+            token,
+            env: Vec::new(),
+            on_spawn: None,
+        }) {
+            warn!("error sending command to the spawning thread: {err:?}");
+        }
+    }
+
+    #[cfg(feature = "agent")]
+    pub fn spawn_with_env(&self, command: Vec<String>, env: Vec<(String, Option<String>)>) {
+        if let Err(err) = self.0.send_blocking(Message {
+            command,
+            token: None,
+            env,
+            on_spawn: None,
+        }) {
+            warn!("error sending agent command to the spawning thread: {err:?}");
+        }
+    }
+
+    pub fn spawn_with_result(
+        &self,
+        command: Vec<String>,
+        token: Option<XdgActivationToken>,
+        on_spawn: impl FnOnce(bool) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        if command.is_empty() {
+            bail!("empty command");
+        }
+        self.0
+            .send_blocking(Message {
+                command,
+                token,
+                env: Vec::new(),
+                on_spawn: Some(Box::new(on_spawn)),
+            })
+            .map_err(|_| anyhow::anyhow!("spawning thread stopped"))
+    }
+
+    /// Spawns the command through the shell.
+    ///
+    /// We hardcode `sh -c`, consistent with other compositors:
+    ///
+    /// - https://github.com/swaywm/sway/blob/b3dcde8d69c3f1304b076968a7a64f54d0c958be/sway/commands/exec_always.c#L64
+    /// - https://github.com/hyprwm/Hyprland/blob/1ac1ff457ab8ef1ae6a8f2ab17ee7965adfa729f/src/managers/KeybindManager.cpp#L987
+    pub fn spawn_sh(&self, command: String, token: Option<XdgActivationToken>) {
+        self.spawn(vec![String::from("sh"), String::from("-c"), command], token);
+    }
+}
 
 /// Increases the nofile rlimit to the maximum and stores the original value.
 pub fn store_and_increase_nofile_rlimit() {
@@ -62,73 +194,21 @@ pub fn restore_nofile_rlimit() {
     unsafe { setrlimit(RLIMIT_NOFILE, &rlim) };
 }
 
-/// Spawns the command to run independently of the compositor.
-pub fn spawn<T: AsRef<OsStr> + Send + 'static>(command: Vec<T>, token: Option<XdgActivationToken>) {
-    if let Err(err) = spawn_with_result(command, token, |_| {}) {
-        warn!("error spawning a thread to spawn the command: {err:?}");
+fn just_spawn(mut command: async_process::Command) -> Option<async_process::Child> {
+    match command.spawn() {
+        Ok(child) => Some(child),
+        Err(err) => {
+            warn!("error spawning {:?}: {:?}", command.get_program(), err);
+            None
+        }
     }
 }
 
-/// Reports whether exec succeeded, without waiting for the application to exit.
-pub fn spawn_with_result<T: AsRef<OsStr> + Send + 'static>(
-    command: Vec<T>,
-    token: Option<XdgActivationToken>,
-    on_spawn: impl FnOnce(bool) + Send + 'static,
-) -> io::Result<()> {
-    spawn_with_env_and_result(command, token, Vec::new(), on_spawn)
-}
-
-#[cfg(feature = "agent")]
-pub fn spawn_with_env<T: AsRef<OsStr> + Send + 'static>(
-    command: Vec<T>,
-    token: Option<XdgActivationToken>,
-    env: Vec<(String, Option<String>)>,
-) {
-    if let Err(err) = spawn_with_env_and_result(command, token, env, |_| {}) {
-        warn!("error spawning a thread to spawn the command: {err:?}");
-    }
-}
-
-fn spawn_with_env_and_result<T: AsRef<OsStr> + Send + 'static>(
-    command: Vec<T>,
-    token: Option<XdgActivationToken>,
-    env: Vec<(String, Option<String>)>,
-    on_spawn: impl FnOnce(bool) + Send + 'static,
-) -> io::Result<()> {
-    let _span = tracy_client::span!();
-
-    if command.is_empty() {
-        on_spawn(false);
-        return Ok(());
-    }
-
-    // Spawning and waiting takes some milliseconds, so do it in a thread.
-    thread::Builder::new()
-        .name("Command Spawner".to_owned())
-        .spawn(move || {
-            let (command, args) = command.split_first().unwrap();
-            spawn_sync(command, args, token, env, on_spawn);
-        })?;
-    Ok(())
-}
-
-/// Spawns the command through the shell.
-///
-/// We hardcode `sh -c`, consistent with other compositors:
-///
-/// - https://github.com/swaywm/sway/blob/b3dcde8d69c3f1304b076968a7a64f54d0c958be/sway/commands/exec_always.c#L64
-/// - https://github.com/hyprwm/Hyprland/blob/1ac1ff457ab8ef1ae6a8f2ab17ee7965adfa729f/src/managers/KeybindManager.cpp#L987
-pub fn spawn_sh(command: String, token: Option<XdgActivationToken>) {
-    spawn(vec![String::from("sh"), String::from("-c"), command], token);
-}
-
-fn spawn_sync(
+fn prepare_command(
     command: impl AsRef<OsStr>,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     token: Option<XdgActivationToken>,
-    extra_env: Vec<(String, Option<String>)>,
-    on_spawn: impl FnOnce(bool),
-) {
+) -> async_process::Command {
     let _span = tracy_client::span!();
 
     let mut command = command.as_ref();
@@ -144,11 +224,7 @@ fn spawn_sync(
     }
 
     let mut process = Command::new(command);
-    process
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    process.args(args);
 
     // Remove RUST_BACKTRACE and RUST_LIB_BACKTRACE from the environment if needed.
     if REMOVE_ENV_RUST_BACKTRACE.load(Ordering::Relaxed) {
@@ -158,8 +234,10 @@ fn spawn_sync(
         process.env_remove("RUST_LIB_BACKTRACE");
     }
 
-    // Remove the systemd NOTIFY_SOCKET variable.
+    // Remove the readiness notification env vars, these are owned by us and depending on timing can
+    // still be available at this point.
     process.env_remove("NOTIFY_SOCKET");
+    process.env_remove("NOTIFY_FD");
 
     // Set DISPLAY if needed.
     let display = CHILD_DISPLAY.read().unwrap();
@@ -180,337 +258,276 @@ fn spawn_sync(
     }
     drop(env);
 
-    for (name, value) in extra_env {
-        if let Some(value) = value {
-            process.env(name, value);
-        } else {
-            process.env_remove(name);
-        }
-    }
-
     if let Some(token) = token.as_ref() {
         process.env("XDG_ACTIVATION_TOKEN", token.as_str());
         process.env("DESKTOP_STARTUP_ID", token.as_str());
     }
 
-    unsafe { process.pre_exec(crate::utils::signals::unblock_all) };
-
-    let child = do_spawn(command, process);
-    on_spawn(child.is_some());
-    let Some(mut child) = child else {
-        return;
-    };
-
-    match child.wait() {
-        Ok(status) => {
-            if !status.success() {
-                warn!("child did not exit successfully: {status:?}");
-            }
-        }
-        Err(err) => {
-            warn!("error waiting for child: {err:?}");
-        }
-    }
-}
-
-#[cfg(not(feature = "systemd"))]
-fn do_spawn(command: &OsStr, mut process: Command) -> Option<Child> {
     unsafe {
-        // Double-fork to avoid having to waitpid the child.
-        process.pre_exec(move || {
-            match libc::fork() {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => (),
-                _ => libc::_exit(0),
-            }
-
+        process.pre_exec(|| {
             restore_nofile_rlimit();
-
-            Ok(())
+            crate::utils::signals::unblock_all()
         });
     }
 
-    let child = match process.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            warn!("error spawning {command:?}: {err:?}");
-            return None;
+    let mut process = async_process::Command::from(process);
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    process
+}
+
+pub fn run_spawnserver() -> anyhow::Result<()> {
+    let mut limits = env::args().skip(1).map(|arg| arg.parse::<rlim_t>());
+    let (Some(Ok(cur)), Some(Ok(max))) = (limits.next(), limits.next()) else {
+        bail!("usage: niri-spawnserver <nofile_rlim_cur> <nofile_rlim_max>");
+    };
+    ORIGINAL_NOFILE_RLIMIT_CUR.store(cur, Ordering::Relaxed);
+    ORIGINAL_NOFILE_RLIMIT_MAX.store(max, Ordering::Relaxed);
+    restore_nofile_rlimit();
+    crate::utils::signals::unblock_all()?;
+
+    async_io::block_on(async {
+        let scope = async {
+            #[cfg(feature = "systemd")]
+            if super::IS_SYSTEMD_SERVICE.load(Ordering::Relaxed) {
+                let timeout = std::pin::pin!(async {
+                    async_io::Timer::after(std::time::Duration::from_secs(5)).await;
+                    bail!("timed out");
+                });
+                let scope = std::pin::pin!(systemd::scope_self(None));
+                let future = futures_util::future::select(scope, timeout);
+                if let Err(err) = future.await.factor_first().0 {
+                    eprintln!("spawnserver could not put itself into scope: {err:?}")
+                }
+            }
+        };
+
+        let read = async {
+            let mut stdin = async_io::Async::new(io::stdin())?;
+            let mut buf = Vec::new();
+            futures_util::AsyncReadExt::read_to_end(&mut stdin, &mut buf)
+                .await
+                .context("could not read stdin")?;
+            Ok::<_, anyhow::Error>(buf)
+        };
+
+        let (_, read) = futures_util::future::join(scope, read).await;
+        let buf = read?;
+
+        let Some((argc, buf)) = buf.split_first_chunk() else {
+            // No bail!() here as this is the normal exit path when niri itself exits.
+            // Don't want to print a warning in this case.
+            std::process::exit(1);
+        };
+        let argc = u32::from_ne_bytes(*argc);
+
+        let Some((envc, mut buf)) = buf.split_first_chunk() else {
+            bail!("missing env count");
+        };
+        let envc = u32::from_ne_bytes(*envc);
+
+        let mut command_args = std::iter::from_fn(move || {
+            let (size_chunk, remainder) = buf.split_first_chunk()?;
+            let len = u32::from_ne_bytes(*size_chunk);
+            let (string, remainder) = remainder.split_at_checked(len as usize)?;
+            buf = remainder;
+            Some(unsafe { OsStr::from_encoded_bytes_unchecked(string) })
+        });
+
+        let arg0 = command_args.next().context("missing program")?;
+        let mut command = Command::new(arg0);
+
+        let args = command_args.by_ref().take(argc as usize);
+        let mut got = 0;
+        let args = args.inspect(|_| got += 1);
+        command.args(args);
+        if got != argc {
+            bail!("read wrong number of args: expected {argc}, got {got}");
         }
+
+        command.env_clear();
+        let envs = std::iter::from_fn(|| Some((command_args.next()?, command_args.next()?)));
+        let mut got = 0;
+        let envs = envs.inspect(|_| got += 1);
+        command.envs(envs);
+        if got != envc {
+            bail!("read wrong number of envs: expected {envc}, got {got}");
+        }
+
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::null());
+        // SUBTLE: The following will close `stderr` descriptor before the exec, so we make a
+        // CLOEXEC copy of it and will restore stderr if exec fails so we can print out the error.
+        command.stderr(Stdio::null());
+        let stderr = io::stderr().as_fd().try_clone_to_owned()?;
+
+        // Keep a close-on-exec copy of the pipe when stdout is redirected to /dev/null.
+        let status = io::stdout().as_fd().try_clone_to_owned()?;
+        let exec_err = Err(command.exec());
+        let _ = rustix::io::write(status, &[1]);
+
+        unsafe { libc::dup2(stderr.as_raw_fd(), io::stderr().as_raw_fd()) };
+        exec_err.context(format!("could not spawn {arg0:?}"))
+    })
+}
+
+fn prepare_spawnserver() -> Option<async_process::Child> {
+    // The test harness has no niri-spawnserver entry point.
+    if cfg!(test) {
+        return None;
+    }
+    let _span = tracy_client::span!();
+
+    let mut spawnserver = if std::fs::exists("/proc/self/exe").map_err(|_| ()) == Ok(true) {
+        std::process::Command::new("/proc/self/exe")
+    } else {
+        std::process::Command::new(env::current_exe().ok()?)
     };
 
-    Some(child)
+    spawnserver.arg0("niri-spawnserver");
+    let limit_args = [&ORIGINAL_NOFILE_RLIMIT_CUR, &ORIGINAL_NOFILE_RLIMIT_MAX]
+        .map(|limit| limit.load(Ordering::SeqCst).to_string());
+    spawnserver.args(limit_args);
+
+    let mut spawnserver = async_process::Command::from(spawnserver);
+    spawnserver.stdin(Stdio::piped());
+    spawnserver.stdout(Stdio::piped());
+    // exec errors output by spawnserver.
+    spawnserver.stderr(Stdio::inherit());
+
+    match spawnserver.spawn() {
+        Ok(server) => Some(server),
+        Err(e) => {
+            debug!("could not spawn a spawnserver, will fall back to direct spawning: {e:?}");
+            None
+        }
+    }
+}
+
+/// Send a command to the spawnserver to spawn.
+async fn spawn_in_spawnserver(
+    mut spawnserver: async_process::Child,
+    command: async_process::Command,
+) -> Option<async_process::Child> {
+    let mut buf = Vec::with_capacity(4096);
+
+    let args = command.get_args();
+
+    let mut envs = env::vars_os().collect::<HashMap<_, _>>();
+    for (k, v) in command.get_envs() {
+        if let Some(v) = v {
+            envs.insert(k.to_owned(), v.to_owned());
+        } else {
+            envs.remove(k);
+        }
+    }
+
+    buf.extend_from_slice(&(args.len() as u32).to_ne_bytes());
+    buf.extend_from_slice(&(envs.len() as u32).to_ne_bytes());
+
+    let mut serialize = |str: &OsStr| {
+        let len = str.len() as u32;
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(str.as_encoded_bytes());
+    };
+
+    serialize(command.get_program());
+    for arg in args {
+        serialize(arg);
+    }
+
+    for (k, v) in envs {
+        serialize(&k);
+        serialize(&v);
+    }
+
+    {
+        let Some(mut stdin) = spawnserver.stdin.take() else {
+            // This should be unreachable, but we have a reasonable fallback to try.
+            let _ = spawnserver.kill();
+            return just_spawn(command);
+        };
+        let Ok(_) = stdin.write_all(&buf).await else {
+            // Likely reason for a failure here is that spawnserver crashed or got killed.
+            let _ = spawnserver.kill();
+            return just_spawn(command);
+        };
+        drop(stdin); // spawnserver may proceed to exec
+    }
+
+    Some(spawnserver)
+}
+
+pub fn set_cloexec(fd: impl AsFd) -> rustix::io::Result<()> {
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
 }
 
 #[cfg(feature = "systemd")]
-use systemd::do_spawn;
-
-#[cfg(feature = "systemd")]
 mod systemd {
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
 
-    use smithay::reexports::rustix;
-    use smithay::reexports::rustix::io::{close, read, retry_on_intr, write};
-    use smithay::reexports::rustix::pipe::{pipe_with, PipeFlags};
+    use futures_util::StreamExt;
 
     use super::*;
 
-    pub fn do_spawn(command: &OsStr, mut process: Command) -> Option<Child> {
-        #[cfg(target_env = "gnu")]
-        use libc::close_range;
-        #[cfg(target_os = "openbsd")]
-        use libc::closefrom;
-
-        #[cfg(not(target_env = "gnu"))] // musl
-        pub fn close_range(first: libc::c_uint, last: libc::c_uint, flags: libc::c_uint) -> i64 {
-            unsafe {
-                libc::syscall(
-                    libc::SYS_close_range,
-                    first as usize,
-                    last as usize,
-                    flags as usize,
-                )
-            }
-        }
-
-        // When running as a systemd session, we want to put children into their own transient
-        // scopes in order to separate them from the niri process. This is helpful for
-        // example to prevent the OOM killer from taking down niri together with a
-        // misbehaving client.
+    fn scope_name(name: Option<&OsStr>, pid: u32) -> String {
+        // The systemd convention for application units is:
+        // app-<launcher>-<ApplicationID>-<RANDOM>.scope
+        // https://systemd.io/DESKTOP_ENVIRONMENTS/
         //
-        // Putting a child into a scope is done by calling systemd's StartTransientUnit D-Bus method
-        // with a PID. Unfortunately, there seems to be a race in systemd where if the child exits
-        // at just the right time, the transient unit will be created but empty, so it will
-        // linger around forever.
+        // However, we're not tracking .desktop files, so we don't have an ApplicationID.
+        // Furthermore, currently we don't even have a binary name at the time of scope creation.
+        // So, we don't use the "app-" prefix to avoid confusing various smart logic.
         //
-        // To prevent this, we'll use our double-fork (done for a separate reason) to help. In our
-        // intermediate child we will send back the grandchild PID, and in niri we will create a
-        // transient scope with both our intermediate child and the grandchild PIDs set. Only then
-        // we will signal our intermediate child to exit. This way, even if the grandchild
-        // exits quickly, a non-empty scope will be created (with just our intermediate
-        // child), then cleaned up when our intermediate child exits.
+        // > It's a long-standing naming convention for graphical apps. Things like system monitor
+        // > tools would give them special treatment (showing app icon, grouping processes together,
+        // > etc), but also now systemd itself does certain things differently (like grouping all
+        // > instances of the app under one app-<appid>.slice for consistent resource limits)
+        // >
+        // > Because it's an existing convention, appd will piggy back off of it and track extra
+        // > info about the app, like permissions and so on
+        //
+        // https://fosstodon.org/@AdrianVovk/117726324704694737
+        let mut scope_name = String::from("niri-spawn");
 
-        // Make a pipe to receive the grandchild PID.
+        if let Some(name) = name {
+            let name = Path::new(name).file_name().unwrap_or(name);
+            scope_name.push('-');
 
-        let (pipe_pid_read, pipe_pid_write) = pipe_with(PipeFlags::CLOEXEC)
-            .map_err(|err| {
-                warn!("error creating a pipe to transfer child PID: {err:?}");
-            })
-            .ok()
-            .unzip();
-        // Make a pipe to wait in the intermediate child.
-        let (pipe_wait_read, pipe_wait_write) = pipe_with(PipeFlags::CLOEXEC)
-            .map_err(|err| {
-                warn!("error creating a pipe for child to wait on: {err:?}");
-            })
-            .ok()
-            .unzip();
-        if pipe_pid_read.is_none() || pipe_wait_read.is_none() {
-            return None;
-        }
-
-        unsafe {
-            // The fds will be duplicated after a fork and closed on exec or exit automatically. Get
-            // the raw fd inside so that it's not closed any extra times.
-            let mut pipe_pid_read_fd = pipe_pid_read.as_ref().map(|fd| fd.as_raw_fd());
-            let mut pipe_pid_write_fd = pipe_pid_write.as_ref().map(|fd| fd.as_raw_fd());
-            let mut pipe_wait_read_fd = pipe_wait_read.as_ref().map(|fd| fd.as_raw_fd());
-            let mut pipe_wait_write_fd = pipe_wait_write.as_ref().map(|fd| fd.as_raw_fd());
-
-            // Double-fork to avoid having to waitpid the child.
-            process.pre_exec(move || {
-                // Close FDs that we don't need. Especially important for the write ones to unblock
-                // the readers.
-                if let Some(fd) = pipe_pid_read_fd.take() {
-                    close(fd);
-                }
-                if let Some(fd) = pipe_wait_write_fd.take() {
-                    close(fd);
-                }
-
-                // Convert the FDs to OwnedFd, which will close them in all of our fork paths.
-                let pipe_pid_write = pipe_pid_write_fd.take().map(|fd| OwnedFd::from_raw_fd(fd));
-                let pipe_wait_read = pipe_wait_read_fd.take().map(|fd| OwnedFd::from_raw_fd(fd));
-
-                match libc::fork() {
-                    -1 => return Err(io::Error::last_os_error()),
-                    0 => (),
-                    grandchild_pid => {
-                        // Send back the PID.
-                        if let Some(pipe) = pipe_pid_write {
-                            let _ = write_all(&pipe, &libc::getpid().to_ne_bytes());
-                            let _ = write_all(pipe, &grandchild_pid.to_ne_bytes());
-                        }
-
-                        // Wait until the parent signals us to exit.
-                        if let Some(pipe) = pipe_wait_read {
-                            // We're going to exit afterwards. Close all other FDs to allow
-                            // Command::spawn() to return in the parent process.
-                            #[cfg(not(target_os = "openbsd"))]
-                            {
-                                let raw = pipe.as_raw_fd() as u32;
-                                let _ = close_range(0, raw - 1, 0);
-                                let _ = close_range(raw + 1, !0, 0);
-                            }
-                            #[cfg(target_os = "openbsd")]
-                            {
-                                let raw = pipe.as_raw_fd();
-                                for fd in 0..raw {
-                                    close(fd);
-                                }
-                                closefrom(raw + 1);
-                            }
-
-                            let _ = read_all(pipe, &mut [0]);
-                        }
-
-                        libc::_exit(0)
-                    }
-                }
-
-                restore_nofile_rlimit();
-
-                Ok(())
-            });
-        }
-
-        // Command::spawn() waits for the intermediate child when exec fails. Therefore
-        // scope setup and releasing that child must not wait for spawn() to return.
-        thread::scope(|scope| {
-            let setup = thread::Builder::new()
-                .name("Scope Setup".to_owned())
-                .spawn_scoped(scope, move || {
-                    if let Some(pipe) = pipe_pid_read {
-                        let mut buf = [0; 8];
-                        match read_all(pipe, &mut buf) {
-                            Ok(()) => {
-                                let intermediate = i32::from_ne_bytes(buf[..4].try_into().unwrap());
-                                let child = i32::from_ne_bytes(buf[4..].try_into().unwrap());
-                                trace!("spawned PID: {child}");
-                                if let Err(err) =
-                                    start_systemd_scope(command, intermediate as u32, child as u32)
-                                {
-                                    trace!(
-                                        "error starting systemd scope for spawned command: {err:?}"
-                                    );
-                                }
-                            }
-                            Err(err) => warn!("error reading child PID: {err:?}"),
-                        }
-                    }
-                    // The intermediate child can now exit, even if exec failed.
-                    drop(pipe_wait_write);
-                });
-            if let Err(err) = setup {
-                warn!("error spawning scope setup thread: {err:?}");
-                return None;
-            }
-
-            let child = process.spawn();
-            // Also unblock the setup thread if spawning failed before reaching pre_exec.
-            drop(pipe_pid_write);
-            drop(pipe_wait_read);
-            match child {
-                Ok(child) => Some(child),
-                Err(err) => {
-                    warn!("error spawning {command:?}: {err:?}");
-                    None
+            for &c in name.as_bytes() {
+                if c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.') {
+                    scope_name.push(char::from(c));
+                } else {
+                    let _ = write!(scope_name, "\\x{c:02x}");
                 }
             }
-        })
+        }
+
+        let _ = write!(scope_name, "-{pid}.scope");
+        scope_name
     }
 
-    fn write_all(fd: impl AsFd, buf: &[u8]) -> rustix::io::Result<()> {
-        let mut written = 0;
-        loop {
-            let n = retry_on_intr(|| write(&fd, &buf[written..]))?;
-            if n == 0 {
-                return Err(rustix::io::Errno::CANCELED);
-            }
-
-            written += n;
-            if written == buf.len() {
-                return Ok(());
-            }
-        }
-    }
-
-    fn read_all(fd: impl AsFd, buf: &mut [u8]) -> rustix::io::Result<()> {
-        let mut start = 0;
-        loop {
-            let n = retry_on_intr(|| read(&fd, &mut buf[start..]))?;
-            if n == 0 {
-                return Err(rustix::io::Errno::CANCELED);
-            }
-
-            start += n;
-            if start == buf.len() {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Puts a (newly spawned) pid into a transient systemd scope.
+    /// Puts a pid into a transient systemd scope.
     ///
     /// This separates the pid from the compositor scope, which for example prevents the OOM killer
     /// from bringing down the compositor together with a misbehaving client.
-    fn start_systemd_scope(
-        name: &OsStr,
-        intermediate_pid: u32,
-        child_pid: u32,
+    async fn start_systemd_scope(
+        proxy: &zbus::Proxy<'_>,
+        name: Option<&OsStr>,
+        pid: u32,
     ) -> anyhow::Result<()> {
-        use std::fmt::Write as _;
-        use std::os::unix::ffi::OsStrExt;
-        use std::sync::OnceLock;
-
-        use anyhow::Context;
         use zbus::zvariant::{OwnedObjectPath, Value};
-
-        use crate::utils::IS_SYSTEMD_SERVICE;
-
-        // We only start transient scopes if we're a systemd service ourselves.
-        if !IS_SYSTEMD_SERVICE.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-
-        let _span = tracy_client::span!();
-
-        // Extract the basename.
-        let name = Path::new(name).file_name().unwrap_or(name);
-
-        let mut scope_name = String::from("app-niri-");
-
-        // Escape for systemd similarly to libgnome-desktop, which says it had adapted this from
-        // systemd source.
-        for &c in name.as_bytes() {
-            if c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.') {
-                scope_name.push(char::from(c));
-            } else {
-                let _ = write!(scope_name, "\\x{c:02x}");
-            }
-        }
-
-        let _ = write!(scope_name, "-{child_pid}.scope");
-
-        // Ask systemd to start a transient scope.
-        static CONNECTION: OnceLock<zbus::Result<zbus::blocking::Connection>> = OnceLock::new();
-        let conn = CONNECTION
-            .get_or_init(zbus::blocking::Connection::session)
-            .clone()
-            .context("error connecting to session bus")?;
-
-        let proxy = zbus::blocking::Proxy::new(
-            &conn,
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-        )
-        .context("error creating a Proxy")?;
-
-        let signals = proxy
-            .receive_signal("JobRemoved")
+        let scope_name = scope_name(name, pid);
+        let mut signals = proxy
+            .receive_signal_with_args("JobRemoved", &[(2, &scope_name)])
+            .await
             .context("error creating a signal iterator")?;
 
-        let pids: &[_] = &[intermediate_pid, child_pid];
+        let pids: &[_] = &[pid];
         let properties: &[_] = &[
             ("PIDs", Value::new(pids)),
             ("CollectMode", Value::new("inactive-or-failed")),
@@ -519,19 +536,39 @@ mod systemd {
 
         let job: OwnedObjectPath = proxy
             .call("StartTransientUnit", &(scope_name, "fail", properties, aux))
+            .await
             .context("error calling StartTransientUnit")?;
 
         trace!("waiting for JobRemoved");
-        for message in signals {
+        while let Some(message) = signals.next().await {
             let body = message.body();
             let body: (u32, OwnedObjectPath, &str, &str) =
                 body.deserialize().context("error parsing signal")?;
-
             if body.1 == job {
-                // Our transient unit had started, we're good to exit the intermediate child.
+                // Our transient unit had started...
                 break;
             }
         }
+
+        Ok(())
+    }
+
+    pub(super) async fn scope_self(name: Option<&OsStr>) -> anyhow::Result<()> {
+        let conn = zbus::Connection::session()
+            .await
+            .context("error connecting to session bus")?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        )
+        .await
+        .context("error creating a Proxy")?;
+
+        start_systemd_scope(&proxy, name, std::process::id())
+            .await
+            .context("could not start a scope")?;
 
         Ok(())
     }
@@ -539,15 +576,20 @@ mod systemd {
 
 #[cfg(test)]
 mod tests {
-    use super::spawn_with_result;
+    use super::Spawner;
 
     #[test]
     fn spawn_reports_exec_failure() {
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn_with_result(vec!["/nonexistent/niri-spawn-test"], None, move |success| {
-            tx.send(success).unwrap();
-        })
-        .unwrap();
+        Spawner::new()
+            .spawn_with_result(
+                vec!["/nonexistent/niri-spawn-test".to_owned()],
+                None,
+                move |success| {
+                    tx.send(success).unwrap();
+                },
+            )
+            .unwrap();
         assert!(!rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("spawn result"));

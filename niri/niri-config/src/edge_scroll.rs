@@ -44,7 +44,7 @@ mod tests {
         assert_eq!(config.edge_scroll[1].output.as_deref(), Some("eDP-1"));
         let bind = &config.edge_scroll[0].binds.0[0];
         assert_eq!(bind.key.trigger, Trigger::WheelScrollUp);
-        assert!(matches!(bind.action, Action::Spawn(_)));
+        assert!(matches!(bind.press_action(), Some(Action::Spawn(_))));
         assert_eq!(bind.cooldown.unwrap().as_millis(), 50);
         for text in [
             r#"edge-scroll "diagonal" { binds { WheelScrollUp { close-window; }; }; }"#,

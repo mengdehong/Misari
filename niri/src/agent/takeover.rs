@@ -7,13 +7,12 @@
 
 use std::cell::{Cell, Ref};
 use std::fs::File;
-use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::{FilterResult, Keycode};

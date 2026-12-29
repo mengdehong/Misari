@@ -5,8 +5,10 @@ use std::collections::HashMap;
 
 use calloop::RegistrationToken;
 use enumflags2::BitFlags;
-use smithay::backend::input::{InputTime, KeyState, Keycode};
-use smithay::backend::libei::{EiInput, EiInputConnection, EiInputEvent, EiInputSeat, EiRegion};
+use smithay::backend::input::{InputEvent, InputTime, KeyState, Keycode};
+use smithay::backend::libei::{
+    EiInput, EiInputConnection, EiInputEvent, EiInputSeat, EiRegion, SpecialEvent,
+};
 use smithay::input::keyboard::{xkb, Keysym, ModifiersState, SerializedMods};
 use smithay::utils::{Point, Rectangle, Size};
 
@@ -215,7 +217,7 @@ impl State {
             keyboard_handle.advertise_modifier_state(self);
         }
 
-        self.process_input_event::<RdInputBackend>(smithay::backend::input::InputEvent::Keyboard {
+        self.process_input_event::<RdInputBackend>(InputEvent::Keyboard {
             event: RdEventAdapter {
                 session_id,
                 time,
@@ -334,12 +336,29 @@ fn handle_ei_input_event(
             };
 
             match &event {
-                smithay::backend::input::InputEvent::DeviceAdded { device }
+                InputEvent::Special(SpecialEvent::TextKeysym(event)) => {
+                    let state = match event.state {
+                        reis::eis::keyboard::KeyState::Press => KeyState::Pressed,
+                        reis::eis::keyboard::KeyState::Released => KeyState::Released,
+                    };
+                    global_state.emulate_keysym(
+                        event.keysym,
+                        state,
+                        session_id,
+                        InputTime::from_micros(event.time),
+                    );
+                    return;
+                }
+                InputEvent::Special(SpecialEvent::TextUtf8(event)) => {
+                    debug!("ignoring text {:?} from EI client", event.text);
+                    return;
+                }
+                InputEvent::DeviceAdded { device }
                     if device.has_capability(reis::request::DeviceCapability::Touch) =>
                 {
                     sess.touch_devices += 1;
                 }
-                smithay::backend::input::InputEvent::DeviceRemoved { device }
+                InputEvent::DeviceRemoved { device }
                     if device.has_capability(reis::request::DeviceCapability::Touch) =>
                 {
                     sess.touch_devices = sess.touch_devices.saturating_sub(1);
@@ -350,12 +369,6 @@ fn handle_ei_input_event(
             // This also refreshes the Wayland device capabilities (e.g. wl_touch), which
             // should happen after updating the touch device count above.
             global_state.process_input_event(event);
-        }
-        EiInputEvent::TextKeysym { keysym, state } => {
-            global_state.emulate_keysym(keysym, state, session_id, InputTime::now());
-        }
-        EiInputEvent::TextUtf8 { text } => {
-            debug!("ignoring text {text:?} from EI client");
         }
     }
 }
